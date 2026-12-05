@@ -7,6 +7,22 @@
 
 namespace ktt_flash {
 
+#if defined(ARCH_WORMHOLE)
+    // Expand the BF16 key-mask row before multicast / publication. Each face
+    // row is eight words. Faces 2 and 3 repeat the rows of faces 0 and 1.
+    [[gnu::noinline]] inline void expand_mask_rows(uint32_t base, uint32_t count, uint32_t page) {
+        for (uint32_t t = 0; t < count; ++t) {
+            auto* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + t * page);
+            for (uint32_t face = 0; face < 4; ++face) {
+                const auto* row = tile + (face % 2) * 128;
+                for (uint32_t i = face < 2 ? 8 : 0; i < 128; ++i) {
+                    tile[face * 128 + i] = row[i % 8];
+                }
+            }
+        }
+    }
+#endif
+
     // Issues NoC reads of the core's zero region over rows [first, 32) of the bf16
     // tile at L1 `addr` (four 16 x 16 faces); complete after noc_async_read_barrier.
     inline void zero_rows_async(uint32_t addr, uint32_t first) {

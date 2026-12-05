@@ -30,6 +30,8 @@
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/operations/eltwise/ternary/ternary.hpp"
+#include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/reduction/generic/generic_reductions.hpp"
 #include "ttnn/operations/experimental/transformer/nlp_concat_heads/nlp_concat_heads.hpp"
 #include "ttnn/operations/experimental/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp"
@@ -61,13 +63,6 @@ namespace ktt::bridge {
         // bf16 attention ktt_flash supports runs on it unless KTT_FLASH=0 or
         // KTT_CUSTOM_KERNELS=0; read once per call on the calling thread.
         bool flash_enabled() {
-            if (detail::is_wormhole()) {
-                // ktt_flash's SFPU kernels use Blackhole instructions.
-                const char* wh = std::getenv("KTT_FLASH_WH");
-                if (!wh || std::string_view(wh) != "1") {
-                    return false;
-                }
-            }
             const char* v = std::getenv("KTT_FLASH");
             return !(v && std::string_view(v) == "0") && program::own_kernels_enabled();
         }
@@ -430,9 +425,17 @@ namespace ktt::bridge {
                     mo = m->logical_shape()[2] == 1 ? *m
                                                     : ktt_flash::mask_operand(*m, sc);
                 }
-                return ktt_flash::run(
+                auto out = ktt_flash::run(
                     q->tensor, kt, v->tensor, mo, sc, is_causal, config, n.approx
                 );
+                if (m && detail::is_wormhole()) {
+                    // The finite bias used by the streaming softmax loses the
+                    // distinction between a very negative row and a fully masked
+                    // row. Recover the latter from the original additive mask.
+                    auto empty = ttnn::min(ttnn::isneginf(*m), -1, true);
+                    out = ttnn::where(empty, 0.0f, out);
+                }
+                return out;
             }
             // ktt_attention zeroes the rows past the sequence in L1; a ragged head dim
             // pads Q and K columns, which q k^T sums over.

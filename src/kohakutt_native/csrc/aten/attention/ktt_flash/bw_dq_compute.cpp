@@ -14,6 +14,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
+#include "compute_common.hpp"
 #include "flash.hpp"
 #include "flash_bw.hpp"
 #if defined(TRISC_MATH) || defined(TRISC_PACK)
@@ -88,10 +89,17 @@ namespace {
         MATH((math::set_dst_write_addr<
               DstTileShape::Tile32x32,
               UnpackDestination::SrcRegs>(0)));
+#if defined(ARCH_WORMHOLE)
+        MATH((math::set_addr_mod_base()));
+#endif
     }
 
     void math_vector_end() {
         MATH((TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::WAIT_SFPU)));
+#if defined(ARCH_WORMHOLE)
+        MATH((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU)));
+        MATH((math::clear_addr_mod_base()));
+#endif
     }
 
     // The constant tiles, built by the vector unit and packed once: ones (cb_ones);
@@ -99,7 +107,7 @@ namespace {
     // mask (cb_tail) and with both the two combined (cb_ctail); with QTAIL the last
     // query tile's row mask (cb_rtail).
     void constant_tiles() {
-        tile_regs_acquire_math_clear();
+        FLASH_ACQUIRE_DST();
         math_vector_begin();
         MATH((math::clear_dst_reg_addr()));
         MATH((flash::const_lanes()));
@@ -137,9 +145,9 @@ namespace {
             cb_push_back(cb_ctail, 1);
 #endif
         }
-        tile_regs_release_math_clear();
+        FLASH_RELEASE_DST();
         if constexpr (QTAIL != 0) {
-            tile_regs_acquire_math_clear();
+            FLASH_ACQUIRE_DST();
             math_vector_begin();
             MATH((math::clear_dst_reg_addr()));
             MATH((flash::const_lanes()));
@@ -151,7 +159,7 @@ namespace {
             cb_reserve_back(cb_rtail, 1);
             pack_tile(0, cb_rtail);
             cb_push_back(cb_rtail, 1);
-            tile_regs_release_math_clear();
+            FLASH_RELEASE_DST();
             cb_wait_front(cb_rtail, 1);
         }
         cb_wait_front(cb_ones, 1);
@@ -196,12 +204,19 @@ namespace {
         PACK((math::set_dst_write_addr<
               DstTileShape::Tile32x32,
               UnpackDestination::SrcRegs>(0)));
+#if defined(ARCH_WORMHOLE)
+        PACK((math::set_addr_mod_base()));
+#endif
     }
 
     void vector_end() {
         PACK((
             TTI_STALLWAIT(p_stall::STALL_SYNC | p_stall::STALL_PACK, p_stall::WAIT_SFPU)
         ));
+#if defined(ARCH_WORMHOLE)
+        PACK((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU)));
+        PACK((math::clear_addr_mod_base()));
+#endif
     }
 
     // Holds the unpacker until every pack issued so far is in L1.
@@ -220,7 +235,7 @@ namespace {
         cb_reserve_back(cb_prod, DV);
         for (uint32_t t0 = 0; t0 < DV; t0 += DST) {
             const uint32_t w = width(DV, t0);
-            tile_regs_acquire_math_clear();
+            FLASH_ACQUIRE_DST();
             mul_init(cb_do, cb_oin, false);
             for (uint32_t t = 0; t < w; ++t) {
                 mul_tiles(cb_do, cb_oin, r * DV + t0 + t, r * DV + t0 + t, t);
@@ -232,12 +247,12 @@ namespace {
             for (uint32_t t = 0; t < w; ++t) {
                 pack_tile(t, cb_prod);
             }
-            tile_regs_release_math_clear();
+            FLASH_RELEASE_DST();
         }
         cb_push_back(cb_prod, DV);
 
         cb_wait_front(cb_prod, DV);
-        tile_regs_acquire_math_clear();
+        FLASH_ACQUIRE_DST();
         mm_no_mop_init_short(cb_prod, cb_ones, false, 1, 1, DV);
         for (uint32_t t = 0; t < DV; ++t) {
             matmul_block_no_mop(cb_prod, cb_ones, t, 0, 0, false, 1, 1, DV);
@@ -275,7 +290,7 @@ namespace {
         pack_tile(3, cb_dout);
 #endif
         cb_push_back(cb_dout, NST);
-        tile_regs_release_math_clear();
+        FLASH_RELEASE_DST();
         cb_pop_front(cb_prod, DV);
     }
 
@@ -284,7 +299,7 @@ namespace {
     // NO_MASK.
     void score(uint32_t r, uint32_t k, uint32_t t, uint32_t mask, uint32_t mt = 0) {
         ZONE("S");
-        tile_regs_acquire_math_clear();
+        FLASH_ACQUIRE_DST();
         if (mask != NO_MASK) {
             // The mask first; the score matmul accumulates onto it.
             copy_init(mask);
@@ -293,9 +308,9 @@ namespace {
 #ifdef FLASH_MASK_BCAST
         else {
             // The key mask's row of the key tile (a mask tile holds it).
-            unary_bcast_init<BroadcastType::ROW>(cb_mb);
-            unary_bcast<BroadcastType::ROW>(cb_mb, k, 0);
-            unary_bcast_uninit<BroadcastType::ROW>(cb_mb);
+            FLASH_MASK_ROW_INIT(cb_mb);
+            FLASH_MASK_ROW_TILE(cb_mb, k, 0);
+            FLASH_MASK_ROW_UNINIT(cb_mb);
         }
 #endif
         mm_no_mop_init_short(cb_q, cb_k, true, 1, 1, DT);
@@ -319,7 +334,7 @@ namespace {
         pack_format(false);
         pack_accumulate(false);
         pack_tile<true>(1, cb_ds, t);
-        tile_regs_release_math_clear();
+        FLASH_RELEASE_DST();
     }
 
     // dQ_r += dS K over key tiles k .. k + nt - 1 of the block (the oldest cb_ds
@@ -329,7 +344,7 @@ namespace {
         cb_wait_front(cb_ds, SC);
         for (uint32_t d0 = 0; d0 < DT; d0 += DST) {
             const uint32_t w = width(DT, d0);
-            tile_regs_acquire_math_clear();
+            FLASH_ACQUIRE_DST();
             mm_no_mop_init_short(cb_ds, cb_k, false, 1, 1, nt);
             for (uint32_t d = 0; d < w; ++d) {
                 for (uint32_t t = 0; t < nt; ++t) {
@@ -345,7 +360,7 @@ namespace {
             for (uint32_t d = 0; d < w; ++d) {
                 pack_tile<true>(d, cb_acc, r * DT + d0 + d);
             }
-            tile_regs_release_math_clear();
+            FLASH_RELEASE_DST();
         }
         cb_pop_front(cb_ds, SC);
     }
@@ -356,7 +371,7 @@ namespace {
         cb_reserve_back(cb_out, DT);
         for (uint32_t d0 = 0; d0 < DT; d0 += DST) {
             const uint32_t w = width(DT, d0);
-            tile_regs_acquire_math_clear();
+            FLASH_ACQUIRE_DST();
             reconfig_data_format_srca(cb_k, cb_acc);
             copy_init(cb_acc);
             for (uint32_t d = 0; d < w; ++d) {
@@ -373,7 +388,7 @@ namespace {
             for (uint32_t d = 0; d < w; ++d) {
                 pack_tile(d, cb_out);
             }
-            tile_regs_release_math_clear();
+            FLASH_RELEASE_DST();
         }
         cb_push_back(cb_out, DT);
     }

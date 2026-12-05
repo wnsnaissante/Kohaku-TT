@@ -13,6 +13,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
+#include "compute_common.hpp"
 #include "flash.hpp"
 #include "flash_bw.hpp"
 #if defined(TRISC_MATH) || defined(TRISC_PACK)
@@ -88,10 +89,17 @@ namespace {
         MATH((math::set_dst_write_addr<
               DstTileShape::Tile32x32,
               UnpackDestination::SrcRegs>(0)));
+#if defined(ARCH_WORMHOLE)
+        MATH((math::set_addr_mod_base()));
+#endif
     }
 
     void math_vector_end() {
         MATH((TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::WAIT_SFPU)));
+#if defined(ARCH_WORMHOLE)
+        MATH((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU)));
+        MATH((math::clear_addr_mod_base()));
+#endif
     }
 
     // Pack thread: waits for the math section, vector unit on the current Dst half.
@@ -104,12 +112,19 @@ namespace {
         PACK((math::set_dst_write_addr<
               DstTileShape::Tile32x32,
               UnpackDestination::SrcRegs>(0)));
+#if defined(ARCH_WORMHOLE)
+        PACK((math::set_addr_mod_base()));
+#endif
     }
 
     void vector_end() {
         PACK((
             TTI_STALLWAIT(p_stall::STALL_SYNC | p_stall::STALL_PACK, p_stall::WAIT_SFPU)
         ));
+#if defined(ARCH_WORMHOLE)
+        PACK((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU)));
+        PACK((math::clear_addr_mod_base()));
+#endif
     }
 
     // Holds the unpacker until every pack issued so far is in L1.
@@ -134,7 +149,7 @@ namespace {
             return;
         }
 #endif
-        tile_regs_acquire_math_clear();
+        FLASH_ACQUIRE_DST();
         math_vector_begin();
         MATH((math::clear_dst_reg_addr()));
         MATH((flash::const_lanes()));
@@ -170,7 +185,7 @@ namespace {
             cb_push_back(cb_ctail, 1);
 #endif
         }
-        tile_regs_release_math_clear();
+        FLASH_RELEASE_DST();
 #ifdef FLASH_CAUSAL
         cb_wait_front(cb_causal, 1);
 #endif
@@ -212,7 +227,7 @@ namespace {
         ZONE("T");
         for (uint32_t t0 = 0; t0 < n; t0 += DST) {
             const uint32_t w = width(n, t0);
-            tile_regs_acquire_math_clear();
+            FLASH_ACQUIRE_DST();
             copy_init(src, 1, 1);
             for (uint32_t t = 0; t < w; ++t) {
                 copy_tile(src, first + t0 + t, t);
@@ -224,7 +239,7 @@ namespace {
             for (uint32_t t = 0; t < w; ++t) {
                 pack_tile<true>(t, dst, o0 + t0 + t);
             }
-            tile_regs_release_math_clear();
+            FLASH_RELEASE_DST();
         }
     }
 
@@ -235,7 +250,7 @@ namespace {
     // buffer of the score tile's mask tile (its tile `mt`), or NO_MASK.
     void score(uint32_t i, uint32_t j, uint32_t t, uint32_t mask, uint32_t mt = 0) {
         ZONE("S");
-        tile_regs_acquire_math_clear();
+        FLASH_ACQUIRE_DST();
         if (mask != NO_MASK) {
             // The mask first; the score matmul accumulates onto it.
             copy_init(mask);
@@ -244,9 +259,9 @@ namespace {
 #ifdef FLASH_MASK_BCAST
         else {
             // The key mask's row of key row j (a mask tile holds it).
-            unary_bcast_init<BroadcastType::ROW>(cb_mb);
-            unary_bcast<BroadcastType::ROW>(cb_mb, j, 0);
-            unary_bcast_uninit<BroadcastType::ROW>(cb_mb);
+            FLASH_MASK_ROW_INIT(cb_mb);
+            FLASH_MASK_ROW_TILE(cb_mb, j, 0);
+            FLASH_MASK_ROW_UNINIT(cb_mb);
         }
 #endif
 #ifdef FLASH_BW_KQ
@@ -291,7 +306,7 @@ namespace {
         pack_accumulate(false);
         pack_tile<true>(0, cb_p, t);
         pack_tile<true>(1, cb_ds, t);
-        tile_regs_release_math_clear();
+        FLASH_RELEASE_DST();
     }
 
     // Dst tiles d0 .. d0 + w - 1 += the products for output tiles u0 .. u0 + w - 1 (of
@@ -339,7 +354,7 @@ namespace {
     ) {
         for (uint32_t u0 = 0; u0 < n; u0 += DST) {
             const uint32_t w = width(n, u0);
-            tile_regs_acquire_math_clear();
+            FLASH_ACQUIRE_DST();
             products(stream, chunk, first, n, u0, w, 0, nt);
             tile_regs_commit();
             tile_regs_wait();
@@ -348,7 +363,7 @@ namespace {
             for (uint32_t u = 0; u < w; ++u) {
                 pack_tile<true>(u, acc, j * n + u0 + u);
             }
-            tile_regs_release_math_clear();
+            FLASH_RELEASE_DST();
         }
     }
 
@@ -360,7 +375,7 @@ namespace {
         cb_wait_front(cb_p, SC);
         cb_wait_front(cb_ds, SC);
         if constexpr (DV + DT <= DST) {
-            tile_regs_acquire_math_clear();
+            FLASH_ACQUIRE_DST();
             products(cb_sv, cb_p, first, DV, 0, DV, 0, nt);
             products(cb_sk, cb_ds, first, DT, 0, DT, DV, nt);
             tile_regs_commit();
@@ -373,7 +388,7 @@ namespace {
             for (uint32_t d = 0; d < DT; ++d) {
                 pack_tile<true>(DV + d, cb_dk, j * DT + d);
             }
-            tile_regs_release_math_clear();
+            FLASH_RELEASE_DST();
         } else {
             accumulate_into(cb_sv, cb_p, cb_dv, j, first, nt, DV, first_chunk);
             accumulate_into(cb_sk, cb_ds, cb_dk, j, first, nt, DT, first_chunk);
@@ -390,7 +405,7 @@ namespace {
     ) {
         for (uint32_t u0 = 0; u0 < n; u0 += DST) {
             const uint32_t w = width(n, u0);
-            tile_regs_acquire_math_clear();
+            FLASH_ACQUIRE_DST();
             reconfig_data_format_srca(cb_k, acc);
             copy_init(acc);
             for (uint32_t u = 0; u < w; ++u) {
@@ -409,7 +424,7 @@ namespace {
             for (uint32_t u = 0; u < w; ++u) {
                 pack_tile<true>(u, out, o0 + u0 + u);
             }
-            tile_regs_release_math_clear();
+            FLASH_RELEASE_DST();
         }
     }
 
@@ -417,7 +432,7 @@ namespace {
     [[maybe_unused]] void clear_row(uint32_t acc, uint32_t j, uint32_t n) {
         for (uint32_t u0 = 0; u0 < n; u0 += DST) {
             const uint32_t w = width(n, u0);
-            tile_regs_acquire_math_clear();
+            FLASH_ACQUIRE_DST();
             tile_regs_commit();
             tile_regs_wait();
             pack_format(true);
@@ -425,7 +440,7 @@ namespace {
             for (uint32_t u = 0; u < w; ++u) {
                 pack_tile<true>(u, acc, j * n + u0 + u);
             }
-            tile_regs_release_math_clear();
+            FLASH_RELEASE_DST();
         }
     }
 

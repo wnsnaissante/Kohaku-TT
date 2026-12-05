@@ -20,18 +20,6 @@ BOUND = {"flash": 8e-3, "own": 2e-2, "ttnn": 3e-2, "math": 2e-2}
 GRAD_BOUND = 3e-2
 
 
-def _flash_gated():
-    return (
-        device_profile().arch == "wormhole_b0" and os.environ.get("KTT_FLASH_WH") != "1"
-    )
-
-
-@pytest.fixture
-def flash_enabled(native):
-    if _flash_gated():
-        pytest.skip("Flash on Wormhole requires KTT_FLASH_WH=1")
-
-
 def _rel(y, ref):
     return ((y.double() - ref).norm() / ref.norm()).item()
 
@@ -71,16 +59,29 @@ def test_each_kernel_takes_what_it_supports(native, kernel):
     q, k, v = _qkv(1, 4, 4, 128, 64, 1)
     before = native.counters()
     with native.sdpa_kernel(kernel):
-        if kernel == "flash" and _flash_gated():
-            with pytest.raises(
-                RuntimeError, match="flash: disabled for this architecture"
-            ):
-                _run(q, k, v)
-            assert _routes(native, before) == {}
-            return
         y = _run(q, k, v)
     assert _routes(native, before) == {kernel: 1}
     assert _rel(y, _reference(q, k, v)) <= BOUND[kernel]
+
+
+@pytest.mark.parametrize("broadcast", [False, True], ids=["dense", "key-row"])
+def test_wormhole_flash_fully_masked_rows(native, broadcast):
+    if device_profile().arch != "wormhole_b0":
+        pytest.skip("Wormhole row normalization")
+    q, k, v = _qkv(2, 2, 2, 197, 64, 7)
+    keep = torch.ones(2, 1, 1 if broadcast else 197, 197, dtype=torch.bool)
+    keep[0, :, ::2] = False
+    keep[1, :, :, :-1] = False  # one visible key in the ragged last tile
+    mask = (
+        keep
+        if broadcast
+        else torch.zeros_like(keep, dtype=q.dtype).masked_fill(~keep, -torch.inf)
+    )
+    with native.sdpa_kernel("flash"):
+        y = _run(q, k, v, attn_mask=mask.to("tt"))
+    empty = ~keep.any(dim=-1, keepdim=True)
+    assert torch.count_nonzero(y.masked_select(empty)) == 0
+    assert _rel(y, _reference(q, k, v, mask=keep)) <= BOUND["flash"]
 
 
 def test_scope_with_several_kernels_takes_the_first_that_fits(native, monkeypatch):
@@ -102,12 +103,6 @@ DEFAULT_CASES = [
     ("flash-head-dim", (1, 4, 4, 128, 40), torch.bfloat16, False, None, None),
     ("flash-fp32", (1, 4, 4, 128, 64), torch.float32, True, None, None),
 ]
-WORMHOLE_ROUTES = {
-    "flash": "ttnn",
-    "flash-mask": "ttnn",
-    "flash-head-dim": "math",
-    "flash-fp32": "own",
-}
 
 
 @pytest.mark.parametrize(
@@ -136,8 +131,6 @@ def test_default_routing_unchanged(
     assert len(routes) == 1 and list(routes.values()) == [1], routes
     (kernel,) = routes
     expected = name.split("-")[0]
-    if _flash_gated():
-        expected = WORMHOLE_ROUTES.get(name, expected)
     assert kernel == expected
     with native.sdpa_kernel(kernel):
         again = _run(q, k, v, **kw)
@@ -163,8 +156,6 @@ def test_refused_call_raises(native, kernels, shape, dtype, kind, causal, messag
     refused = pytest.raises(RuntimeError, match="no allowed kernel takes attention")
     with refused as err, native.sdpa_kernel(*kernels):
         _run(q, k, v, attn_mask=mask, is_causal=causal)
-    if kernels == ("flash",) and _flash_gated():
-        message = "flash: disabled for this architecture"
     assert message in str(err.value)
     assert f"[{b}, {h}, " in str(err.value)
 
@@ -200,8 +191,6 @@ def _train_reference(q, k, v, grad, causal=False, mask=None):
 
 @pytest.mark.parametrize("kernel", ["flash", "ttnn"])
 def test_training_runs_forward_and_backward_on_the_kernel(native, kernel):
-    if kernel == "flash" and _flash_gated():
-        pytest.skip("Flash on Wormhole requires KTT_FLASH_WH=1")
     q, k, v = _qkv(1, 4, 4, 128, 64, 6)
     grad = torch.randn(1, 4, 128, 64).to(torch.bfloat16)
     before = native.counters()
@@ -214,7 +203,7 @@ def test_training_runs_forward_and_backward_on_the_kernel(native, kernel):
         assert _rel(y, ref) <= GRAD_BOUND
 
 
-def test_masked_training_needs_math_for_its_backward(native, flash_enabled):
+def test_masked_training_needs_math_for_its_backward(native):
     q, k, v = _qkv(1, 4, 4, 128, 64, 7)
     grad = torch.randn(1, 4, 128, 64).to(torch.bfloat16)
     mask = torch.rand(1, 1, 128, 128, generator=torch.Generator().manual_seed(8)) > 0.2
@@ -230,7 +219,7 @@ def test_masked_training_needs_math_for_its_backward(native, flash_enabled):
         assert _rel(y, ref) <= GRAD_BOUND
 
 
-def test_backward_keeps_the_forward_kernel(native, flash_enabled):
+def test_backward_keeps_the_forward_kernel(native):
     """The scope open at backward time does not change the backward's kernel."""
     q, k, v = _qkv(1, 4, 4, 128, 64, 9)
     qt, kt, vt = (t.to("tt").requires_grad_() for t in (q, k, v))
@@ -251,11 +240,7 @@ def test_varlen_needs_flash(native, monkeypatch, flash):
     q, k, v = (t.squeeze(0).transpose(0, 1).contiguous().to("tt") for t in cpu)
     offsets = [0, 30, 64]
     with native.sdpa_kernel("ttnn", "math"):
-        if (
-            flash == "1"
-            and not _flash_gated()
-            and os.environ.get("KTT_CUSTOM_KERNELS") != "0"
-        ):
+        if flash == "1" and os.environ.get("KTT_CUSTOM_KERNELS") != "0":
             with pytest.raises((ValueError, RuntimeError), match="flash only"):
                 native.sdpa_varlen(q, k, v, offsets)
             return
@@ -275,8 +260,7 @@ def test_scope_reaches_compiled_code(native):
         fn(q, k, v)
     fn(q, k, v)
     torch.tt.synchronize()
-    expected = {"ttnn": 2} if _flash_gated() else {"ttnn": 1, "flash": 1}
-    assert _routes(native, before) == expected
+    assert _routes(native, before) == {"ttnn": 1, "flash": 1}
 
 
 def test_trace_keeps_the_scope_of_its_capture(native):

@@ -254,6 +254,9 @@ void kernel_main() {
                         noc_async_read_barrier();
                     }
 #endif
+#if defined(ARCH_WORMHOLE) && defined(FLASH_MASK_BCAST)
+                    ktt_flash::expand_mask_rows(mb, rows, page);
+#endif
                     cb_push_back(cb_k, R * DT);
                     cb_push_back(cb_v, R * DV);
 #ifdef FLASH_MASK_BCAST

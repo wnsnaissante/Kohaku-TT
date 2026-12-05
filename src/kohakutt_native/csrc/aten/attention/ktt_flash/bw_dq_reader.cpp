@@ -305,6 +305,9 @@ void kernel_main() {
                     }
 #endif
                     push_rows();
+#if defined(ARCH_WORMHOLE) && defined(FLASH_MASK_BCAST)
+                    ktt_flash::expand_mask_rows(mbase, kb, page);
+#endif
                     if (receivers > 0) {
                         noc_semaphore_wait(ready, receivers);
                         noc_semaphore_set(ready, 0);

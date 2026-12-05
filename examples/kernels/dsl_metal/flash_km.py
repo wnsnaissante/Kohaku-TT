@@ -8,6 +8,7 @@ import contextlib
 import math
 import struct
 import textwrap
+from importlib.resources import files
 
 import torch
 
@@ -34,6 +35,13 @@ ZONES = False
 
 # ktt_flash's vector-unit code (its accurate exp only): the math thread's lane maxima
 # and constant tiles, the pack thread's row state, exp, rescale and normalization.
+# Embed the installed device header so standalone generated kernels carry the
+# same Wormhole instruction schedules and replay lengths as the native kernel.
+_WORMHOLE_SFPU = (
+    files("kohakutt_native")
+    .joinpath("csrc/aten/attention/ktt_flash/sfpu.hpp")
+    .read_text()
+)
 VECTOR = km.SfpuFn(
     "flash_km_vector",
     textwrap.dedent("""
@@ -42,11 +50,21 @@ VECTOR = km.SfpuFn(
     #include "cmath_common.h"
     #include "llk_math_eltwise_unary_sfpu_init.h"
     #include "sfpi.h"
+    #if defined(ARCH_WORMHOLE)
+    #include "ktt_flash/sfpu.hpp"
+    #endif
     #endif
     namespace {
     #if defined(TRISC_MATH) || defined(TRISC_PACK)
     namespace fk {
     using namespace ckernel;
+    #if defined(ARCH_WORMHOLE)
+    inline void math_init(uint32_t a_bits) {
+        llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>();
+        flash::init(__builtin_bit_cast(float, a_bits));
+        flash::macro_init();
+    }
+    #else
     constexpr uint32_t L0 = p_sfpu::LREG0, L1 = p_sfpu::LREG1, L2 = p_sfpu::LREG2;
     constexpr uint32_t L3 = p_sfpu::LREG3, L4 = p_sfpu::LREG4, L5 = p_sfpu::LREG5;
     constexpr uint32_t L6 = p_sfpu::LREG6, L7 = p_sfpu::LREG7;
@@ -94,18 +112,30 @@ VECTOR = km.SfpuFn(
         TTI_SFPNOP;
     }
 
+    #endif
+
     inline void math_begin() {
         TTI_STALLWAIT(p_stall::STALL_SFPU | p_stall::STALL_SYNC, p_stall::MATH);
         math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(
             0);
         t6_mutex_acquire(mutex::SFPU);
+    #if defined(ARCH_WORMHOLE)
+        math::set_addr_mod_base();
+    #endif
     }
 
     inline void math_end() {
         TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::WAIT_SFPU);
+    #if defined(ARCH_WORMHOLE)
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+        math::clear_addr_mod_base();
+    #endif
         t6_mutex_release(mutex::SFPU);
     }
 
+    #if defined(ARCH_WORMHOLE)
+    using flash::state_max;
+    #else
     template <uint32_t nt>
     inline void band_lane_max() {
         constexpr uint32_t offs[4] = {0, 2, 16, 18};
@@ -133,6 +163,8 @@ VECTOR = km.SfpuFn(
         math::clear_dst_reg_addr();
     }
 
+    #endif
+
     // Math thread: each band's lane maxima of score slots 0 .. nt - 1 into the state
     // tile's left odd columns.
     [[gnu::noinline]] void max_section(uint32_t nt) {
@@ -147,6 +179,16 @@ VECTOR = km.SfpuFn(
         math_end();
     }
 
+    #if defined(ARCH_WORMHOLE)
+    using flash::const_lanes;
+    inline void const_tile(uint32_t kind, uint32_t t, uint32_t tail) {
+        constexpr flash::Const kinds[] = {
+            flash::Const::Ones, flash::Const::Causal,
+            flash::Const::Tail, flash::Const::CausalTail
+        };
+        flash::const_tile(kinds[kind], t, tail);
+    }
+    #else
     inline void const_lanes() {
         TTI_SFPMOV(0, 15, L4, 0);
         TTI_SFPLOADI(L3, sfpi::SFPLOADI_MOD0_USHORT, 14);
@@ -220,6 +262,8 @@ VECTOR = km.SfpuFn(
         }
     }
 
+    #endif
+
     // Math thread: ones, the causal mask and, with a ragged last key tile, the tail
     // masks into slots 0-3.
     [[gnu::noinline]] void const_section(uint32_t tail) {
@@ -236,6 +280,9 @@ VECTOR = km.SfpuFn(
         math_end();
     }
 
+    #if defined(ARCH_WORMHOLE)
+    using flash::addr_init;
+    #else
     // Pack thread: address modes 7 (no step) and 6 (4 rows).
     inline void addr_init() {
         addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(
@@ -243,6 +290,8 @@ VECTOR = km.SfpuFn(
         addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(
             ADDR_MOD_6);
     }
+
+    #endif
 
     inline void pack_begin() {
         TTI_SEMWAIT(
@@ -252,13 +301,24 @@ VECTOR = km.SfpuFn(
         math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(
             0);
         t6_mutex_acquire(mutex::SFPU);
+    #if defined(ARCH_WORMHOLE)
+        math::set_addr_mod_base();
+    #endif
     }
 
     inline void pack_end() {
         TTI_STALLWAIT(p_stall::STALL_SYNC | p_stall::STALL_PACK, p_stall::WAIT_SFPU);
+    #if defined(ARCH_WORMHOLE)
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+        math::clear_addr_mod_base();
+    #endif
         t6_mutex_release(mutex::SFPU);
     }
 
+    #if defined(ARCH_WORMHOLE)
+    using flash::state_update;
+    using flash::exp_step;
+    #else
     inline void row_segment_max() {
         TTI_SFPSHFT2(0, L0, L1, 3);
         TTI_SFPSWAP(0, L0, L1, 1);
@@ -384,6 +444,8 @@ VECTOR = km.SfpuFn(
         math::clear_dst_reg_addr();
     }
 
+    #endif
+
     // Pack thread: the row state of the step from its lane maxima, then P = exp of
     // score slots 0 .. nt - 1 in place.
     [[gnu::noinline]] void exp_section(uint32_t first, uint32_t nt, uint32_t thr) {
@@ -403,6 +465,19 @@ VECTOR = km.SfpuFn(
         pack_end();
     }
 
+    #if defined(ARCH_WORMHOLE)
+    [[gnu::noinline]] void rescale_section() {
+        pack_begin();
+        flash::rescale_step();
+        pack_end();
+    }
+
+    [[gnu::noinline]] void normalize_section(uint32_t w) {
+        pack_begin();
+        flash::normalize_step(w);
+        pack_end();
+    }
+    #else
     // L7 = alpha = 2^(b_new - b_old) of the band (1 where b did not move); b_new from
     // slot 2, b_old from slot 3.
     inline void band_alpha() {
@@ -497,6 +572,8 @@ VECTOR = km.SfpuFn(
         math::clear_dst_reg_addr();
         pack_end();
     }
+    #endif
+
     }  // namespace fk
     #endif
 
@@ -546,8 +623,8 @@ VECTOR = km.SfpuFn(
         copy_tile(o, at, 1);
         reconfig_data_format_srca(o, restore);
     }
-    """),
-    clobbers=["lreg11"],
+    """).replace('#include "ktt_flash/sfpu.hpp"', _WORMHOLE_SFPU),
+    clobbers=["lreg11", "lane_flags"],
 )
 
 # Rows `first` .. 31 of the bf16 tile at L1 `addr` to zero: NoC reads of the core's
@@ -935,8 +1012,15 @@ def compute(p, cb, v):
     renames = []
     if MATH_CLEAR:
         c.include("api/compute/experimental/reg_api.h")
-        renames += ["tile_regs_acquire tile_regs_acquire_math_clear"]
-        renames += ["tile_regs_release tile_regs_release_math_clear"]
+        c.helper(
+            km.CppFn(
+                "flash_km_dst",
+                "#if !defined(ARCH_WORMHOLE)\n"
+                "#define tile_regs_acquire tile_regs_acquire_math_clear\n"
+                "#define tile_regs_release tile_regs_release_math_clear\n"
+                "#endif",
+            )
+        )
     if NO_MOP:
         c.include("api/compute/experimental/matmul_custom.h")
         renames += ["matmul_block_init mm_no_mop_init_short"]

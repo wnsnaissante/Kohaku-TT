@@ -8,9 +8,13 @@ bits and P is bf16, which alone gives about 5.5e-3 on these inputs; CPU bf16 (fp
 bf16 output) is about 1.7e-3.
 """
 
+import os
+
 import pytest
 import torch
 import torch.nn.functional as F
+
+from kohakutt.device.info import row_panels
 
 BOUND = 8e-3
 
@@ -182,14 +186,19 @@ def test_approx_exp(native, b, h, hk, s, d, causal, kind):
     assert _rel(y, ref) <= APPROX_BOUND
 
 
-# (b, h): the most (batch, head) pairs of one query tile whose jobs fit a core's runtime
-# args on the 110-core grid, then a count past it (today's route: TT-NN SDPA, bf16 Dst,
-# approximate exp).
-@pytest.mark.parametrize("b,h,bound", [(41, 110, BOUND), (44, 110, 5e-2)])
-def test_many_pairs_short_queries(native, b, h, bound):
+# One head per multicast worker keeps the job count per core the same on each grid.
+@pytest.mark.parametrize("b,route,bound", [(41, "flash", BOUND), (44, "ttnn", 5e-2)])
+def test_many_pairs_short_queries(native, b, route, bound):
+    cols, rows = native.compute_grid()
+    if os.environ.get("KTT_MCAST_SPLIT_Y") == "1":
+        rows = row_panels()[0][1] + 1
+    h = cols * rows
     q, k, v, _ = _qkv(b, h, h, 32, 32, b + h)
     ref = F.scaled_dot_product_attention(q.double(), k.double(), v.double())
+    counter = f"attention_{route}"
+    before = native.counters()[counter]
     y = F.scaled_dot_product_attention(q.to("tt"), k.to("tt"), v.to("tt")).cpu()
+    assert native.counters()[counter] == before + 1
     assert torch.isfinite(y).all()
     assert _rel(y, ref) <= bound
 

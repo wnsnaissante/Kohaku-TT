@@ -17,6 +17,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
+#include "compute_common.hpp"
 #include "flash.hpp"
 #if defined(TRISC_MATH) || defined(TRISC_PACK)
 #include "llk_math_eltwise_unary_sfpu_init.h"
@@ -141,10 +142,17 @@ namespace {
               DstTileShape::Tile32x32,
               UnpackDestination::SrcRegs>(0)));
         MATH((t6_mutex_acquire(mutex::SFPU)));
+#if defined(ARCH_WORMHOLE)
+        MATH((math::set_addr_mod_base()));
+#endif
     }
 
     void math_vector_end() {
         MATH((TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::WAIT_SFPU)));
+#if defined(ARCH_WORMHOLE)
+        MATH((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU)));
+        MATH((math::clear_addr_mod_base()));
+#endif
         MATH((t6_mutex_release(mutex::SFPU)));
     }
 
@@ -167,6 +175,17 @@ namespace {
         }
     }
 
+    // Before reusing the same Dst half, drain the packers that read it. On
+    // Wormhole, vector_begin's SEMWAIT replaces the latched STALLWAIT unless
+    // the block mask also stalls the sync unit.
+    inline void wait_for_pack_reads() {
+#if defined(ARCH_WORMHOLE)
+        PACK((TTI_STALLWAIT(p_stall::STALL_SFPU | p_stall::STALL_SYNC, p_stall::PACK)));
+#else
+        PACK((TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::PACK)));
+#endif
+    }
+
     // Pack thread: vector work waits for the math section and holds the SFPU mutex;
     // packs wait for the vector work.
     void vector_begin() {
@@ -179,12 +198,19 @@ namespace {
               DstTileShape::Tile32x32,
               UnpackDestination::SrcRegs>(0)));
         PACK((t6_mutex_acquire(mutex::SFPU)));
+#if defined(ARCH_WORMHOLE)
+        PACK((math::set_addr_mod_base()));
+#endif
     }
 
     void vector_end() {
         PACK((
             TTI_STALLWAIT(p_stall::STALL_SYNC | p_stall::STALL_PACK, p_stall::WAIT_SFPU)
         ));
+#if defined(ARCH_WORMHOLE)
+        PACK((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU)));
+        PACK((math::clear_addr_mod_base()));
+#endif
         PACK((t6_mutex_release(mutex::SFPU)));
     }
 
@@ -193,7 +219,7 @@ namespace {
     void score(const Step& s) {
         ZONE("S");
         const bool first = s.c == 0;
-        tile_regs_acquire_math_clear();
+        FLASH_ACQUIRE_DST();
         // First chunk: any slot (defines every state row).
         reconfig_data_format_srca(cb_v, cb_st);
         copy_init(cb_st);
@@ -206,13 +232,13 @@ namespace {
 #ifdef FLASH_MASK_BCAST
         // The key mask's row for the tiles without a mask tile (a mask tile holds it).
         if (s.mask != (1u << s.nt) - 1) {
-            unary_bcast_init<BroadcastType::ROW>(cb_mb);
+            FLASH_MASK_ROW_INIT(cb_mb);
             for (uint32_t t = 0; t < s.nt; ++t) {
                 if (!((s.mask >> t) & 1)) {
-                    unary_bcast<BroadcastType::ROW>(cb_mb, s.k0 + t, t);
+                    FLASH_MASK_ROW_TILE(cb_mb, s.k0 + t, t);
                 }
             }
-            unary_bcast_uninit<BroadcastType::ROW>(cb_mb);
+            FLASH_MASK_ROW_UNINIT(cb_mb);
         }
 #endif
         if (s.mask != 0) {
@@ -231,11 +257,11 @@ namespace {
             copy_tile(cb_um, t, t);
         }
 #elif defined(FLASH_MASK_BCAST)
-        unary_bcast_init<BroadcastType::ROW>(cb_mb);
+        FLASH_MASK_ROW_INIT(cb_mb);
         for (uint32_t t = 0; t < s.nt; ++t) {
-            unary_bcast<BroadcastType::ROW>(cb_mb, s.k0 + t, t);
+            FLASH_MASK_ROW_TILE(cb_mb, s.k0 + t, t);
         }
-        unary_bcast_uninit<BroadcastType::ROW>(cb_mb);
+        FLASH_MASK_ROW_UNINIT(cb_mb);
 #else
         if (s.diag || s.tail) {
 #ifdef FLASH_CAUSAL
@@ -277,7 +303,7 @@ namespace {
             for (uint32_t t = 0; t < 4; ++t) {
                 dump_tile(t);
             }
-            PACK((TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::PACK)));
+            wait_for_pack_reads();
         }
 #endif
         vector_begin();
@@ -301,7 +327,7 @@ namespace {
         // Lane sums of the step's fp32 P into tile 0 once the packer has read it, to
         // cb_lane.
         cb_reserve_back(cb_lane, 1);
-        PACK((TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::PACK)));
+        wait_for_pack_reads();
         vector_begin();
         PACK((flash::lane_sum_step(s.nt)));
         vector_end();
@@ -309,7 +335,7 @@ namespace {
         pack_tile(0, cb_lane);
         cb_push_back(cb_lane, 1);
 #endif
-        tile_regs_release_math_clear();
+        FLASH_RELEASE_DST();
         cb_push_back(cb_p, SC);
         cb_push_back(cb_stok, 1);
     }
@@ -361,7 +387,7 @@ namespace {
             for (uint32_t j0 = 0; j0 < W; j0 += 4) {
                 const uint32_t w = W - j0 < 4 ? W - j0 : 4;
                 const uint32_t wv = j0 < DV ? (DV - j0 < w ? DV - j0 : w) : 0;
-                tile_regs_acquire_math_clear();
+                FLASH_ACQUIRE_DST();
                 pv_columns(s, j0, wv, j0 <= DV && DV < j0 + w);
                 if (STATS && LANE_COL < j0 + w) {
                     lane_column(LANE_COL - j0);
@@ -373,11 +399,11 @@ namespace {
                 for (uint32_t t = 0; t < w; ++t) {
                     pack_tile<true>(t, cb_o, s.r * W + j0 + t);
                 }
-                tile_regs_release_math_clear();
+                FLASH_RELEASE_DST();
             }
         } else {
             for (uint32_t j = 0; j < W; ++j) {
-                tile_regs_acquire_math_clear();
+                FLASH_ACQUIRE_DST();
                 if (STATS && j == LANE_COL) {
                     lane_column(0);
                 } else {
@@ -398,7 +424,7 @@ namespace {
                 pack_format(true);
                 pack_accumulate(false);
                 pack_tile<true>(0, cb_o, s.r * W + j);
-                tile_regs_release_math_clear();
+                FLASH_RELEASE_DST();
             }
         }
 #ifdef FLASH_DUMP
@@ -406,7 +432,7 @@ namespace {
             // The row's O, l (and lane sums) after this step, fp32.
             for (uint32_t j0 = 0; j0 < W; j0 += 4) {
                 const uint32_t w = W - j0 < 4 ? W - j0 : 4;
-                tile_regs_acquire_math_clear();
+                FLASH_ACQUIRE_DST();
                 reconfig_data_format_srca(cb_v, cb_o);
                 copy_init(cb_o);
                 for (uint32_t t = 0; t < w; ++t) {
@@ -420,7 +446,7 @@ namespace {
                 for (uint32_t t = 0; t < w; ++t) {
                     dump_tile(t);
                 }
-                tile_regs_release_math_clear();
+                FLASH_RELEASE_DST();
             }
         }
 #endif
@@ -442,7 +468,7 @@ namespace {
 #ifdef FLASH_STATS
         // Row log-sum-exp: the final reference into Dst 2, the row's lane sums into
         // Dst 3.
-        tile_regs_acquire_math_clear();
+        FLASH_ACQUIRE_DST();
         reconfig_data_format_srca(cb_v, cb_st);
         copy_init(cb_st);
         copy_tile(cb_st, slot(r, last_c[r]), 2);
@@ -462,12 +488,12 @@ namespace {
         cb_reserve_back(cb_stats, 1);
         pack_tile(2, cb_stats);
         cb_push_back(cb_stats, 1);
-        tile_regs_release_math_clear();
+        FLASH_RELEASE_DST();
 #endif
         cb_reserve_back(cb_out, DV);
         for (uint32_t j0 = 0; j0 < DV; j0 += 3) {
             const uint32_t w = DV - j0 < 3 ? DV - j0 : 3;
-            tile_regs_acquire_math_clear();
+            FLASH_ACQUIRE_DST();
             reconfig_data_format_srca(cb_v, cb_o);
             copy_init(cb_o);
             for (uint32_t t = 0; t < w; ++t) {
@@ -485,7 +511,7 @@ namespace {
             for (uint32_t t = 0; t < w; ++t) {
                 pack_tile(t, cb_out);
             }
-            tile_regs_release_math_clear();
+            FLASH_RELEASE_DST();
         }
         cb_push_back(cb_out, DV);
     }
@@ -494,7 +520,7 @@ namespace {
     // with FLASH_CAUSAL the diagonal mask (cb_causal); with TAIL the last key tile's
     // mask (cb_tail); with both the two combined (cb_ctail).
     void constant_tiles() {
-        tile_regs_acquire_math_clear();
+        FLASH_ACQUIRE_DST();
         math_vector_begin();
         MATH((math::clear_dst_reg_addr()));
         MATH((flash::const_lanes()));
@@ -532,7 +558,7 @@ namespace {
             cb_push_back(cb_ctail, 1);
 #endif
         }
-        tile_regs_release_math_clear();
+        FLASH_RELEASE_DST();
         cb_wait_front(cb_e, 1);
 #ifdef FLASH_CAUSAL
         cb_wait_front(cb_m, 1);
