@@ -2,6 +2,7 @@
 // rethrown to the next caller; ops queued before that are skipped.
 #include "core/device/stream.hpp"
 
+#include "core/device/device.hpp"
 #include "core/device/trace.hpp"
 #include "core/device/tt_bridge.hpp"
 
@@ -95,10 +96,10 @@ namespace ktt::bridge::detail {
         }
 
         // KTT_FETCH_Q_BATCH: eager launches TT-Metal may publish to the device together
-        // (default 8; 0 or 1: each one at once).
+        // (8 on Blackhole; 0 or 1 publishes each launch at once).
         int fetch_queue_batch() {
             const char* v = std::getenv("KTT_FETCH_Q_BATCH");
-            return v ? std::atoi(v) : 8;
+            return v ? std::atoi(v) : (is_blackhole() ? 8 : 0);
         }
 
         // Runs `hook` (a call into TT-Metal); an error it raises is the stream's

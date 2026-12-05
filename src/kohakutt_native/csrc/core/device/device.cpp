@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <any>
 #include <chrono>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,55 @@ namespace ktt::bridge {
 
         // Never destroyed at exit (after TT-Metal's teardown); close() resets it.
         DevicePtr& g_device = *new DevicePtr();
+        std::optional<detail::DeviceProfile> g_profile;
+
+        tt::tt_metal::DispatchCoreConfig dispatch_config() {
+            using namespace tt::tt_metal;
+            const char* value = std::getenv("KTT_DISPATCH_CORE");
+            if (!value) {
+                return DispatchCoreConfig{};
+            }
+            const std::string_view core(value);
+            if (core == "worker") {
+                return DispatchCoreConfig{DispatchCoreType::WORKER};
+            }
+            if (core == "eth") {
+                return DispatchCoreConfig{DispatchCoreType::ETH};
+            }
+            throw std::invalid_argument("KTT_DISPATCH_CORE must be worker or eth");
+        }
+
+        detail::DeviceProfile read_profile(const DevicePtr& mesh) {
+            using tt::tt_metal::BufferType;
+            const auto arch = mesh->arch();
+            const auto grid = mesh->compute_with_storage_grid_size();
+            const auto& alloc = mesh->allocator();
+            const auto banks = alloc->get_num_banks(BufferType::DRAM);
+            detail::DeviceProfile p{};
+            const char* split = std::getenv("KTT_MCAST_SPLIT_Y");
+            p.split_mcast_y = split && std::string_view(split) == "1";
+            p.arch = arch;
+            p.arch_name = "unknown";
+            p.grid_x = grid.x;
+            p.grid_y = grid.y;
+            p.dram_banks = banks;
+            p.l1_bank_size = alloc->get_bank_size(BufferType::L1);
+            p.dram_total_bytes =
+                (static_cast<int64_t>(alloc->get_statistics(BufferType::DRAM)
+                                          .total_allocatable_size_bytes) *
+                 banks);
+            if (arch == tt::ARCH::WORMHOLE_B0) {
+                p.arch_name = "wormhole_b0";
+                p.clock_hz = 1.0e9;
+                p.dram_bw_bps = 288e9;
+            } else if (arch == tt::ARCH::BLACKHOLE) {
+                p.arch_name = "blackhole";
+                p.clock_hz = 1.35e9;
+                p.dram_bw_bps = 512e9;
+            }
+            return p;
+        }
+
         // True while the open mesh runs with fabric enabled by open().
         bool g_fabric = false;
         std::atomic<bool> g_exiting{false};
@@ -171,6 +221,21 @@ namespace ktt::bridge {
     }
 
     namespace detail {
+        const DeviceProfile& device_profile() {
+            if (!g_profile) {
+                throw std::runtime_error("kohakutt_native: device is not open");
+            }
+            return *g_profile;
+        }
+
+        bool is_wormhole() {
+            return device_profile().arch == tt::ARCH::WORMHOLE_B0;
+        }
+
+        bool is_blackhole() {
+            return device_profile().arch == tt::ARCH::BLACKHOLE;
+        }
+
         bool exiting() {
             return g_exiting;
         }
@@ -292,11 +357,16 @@ namespace ktt::bridge {
                 l1_small,   // l1_small_size
                 256 << 20,  // trace_region_size
                 1,          // num_command_queues
-                tt::tt_metal::DispatchCoreConfig{},
+                dispatch_config(),
                 std::nullopt,
                 device_ids
             );
+            g_profile = read_profile(g_device);
         } catch (...) {
+            if (g_device) {
+                ttnn::distributed::close_mesh_device(g_device);
+                g_device.reset();
+            }
             // A failed open leaves no device: the fabric setting must not outlive it.
             if (g_fabric) {
                 tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
@@ -376,6 +446,7 @@ namespace ktt::bridge {
         program::clear_desc_cache();
         ttnn::distributed::close_mesh_device(g_device);
         g_device.reset();
+        g_profile.reset();
         if (g_fabric) {
             tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
             g_fabric = false;
@@ -402,6 +473,23 @@ namespace ktt::bridge {
 
     bool is_open() {
         return static_cast<bool>(g_device);
+    }
+
+    DeviceProfileInfo device_profile() {
+        return detail::device_profile();
+    }
+
+    std::vector<std::vector<int64_t>> device_panels(bool rows) {
+        std::vector<std::vector<int64_t>> spans;
+        detail::run_sync([&] {
+            for (
+                const auto& [first, last] :
+                rows ? program::row_panels() : program::panels()
+            ) {
+                spans.push_back({first, last});
+            }
+        });
+        return spans;
     }
 
     std::vector<int64_t> compute_grid() {

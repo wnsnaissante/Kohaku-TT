@@ -21,9 +21,9 @@ def install():
     torch.utils.generate_methods_for_privateuse1_backend(for_storage=True)
     patches.install()
     varlen.install()
-    # From interpreter exit on, live tt handles are leaked, not freed (TT-Metal's
-    # statics may be gone when they are destroyed).
-    atexit.register(torch.ops.ktt.mark_exiting)
+    # Release traces and close even a single-chip mesh while TT-Metal is alive.
+    # Later tensor finalizers see the native exiting flag.
+    atexit.register(torch.ops.ktt.mark_exiting, True)
     return True
 
 

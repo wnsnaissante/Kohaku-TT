@@ -1,19 +1,19 @@
-// Host time of TT-NN device-operation launches by phase (standard types only: included
-// by both the device and the torch side).
+// Device-side profile populated before the stream starts on each mesh open.
 #pragma once
 
-#include <string>
-#include <vector>
+#include <tt-metalium/mesh_device.hpp>
 
-namespace ktt::bridge {
+#include "core/device/tt_bridge.hpp"
 
-    // One "name count alloc_ns args_ns enqueue_ns" line per device operation launched
-    // since open or the last reset, with KTT_LAUNCH_PHASES=1 at open (else empty):
-    // start to the last output allocation, to the first program (hash, cache lookup,
-    // runtime arguments), to the end (mesh workload enqueue).
-    std::vector<std::string> launch_phases();
+namespace ktt::bridge::detail {
 
-    // Clears the launch_phases() totals.
-    void reset_launch_phases();
+    struct DeviceProfile : DeviceProfileInfo {
+        tt::ARCH arch;
+        bool split_mcast_y;
+    };
 
-}  // namespace ktt::bridge
+    const DeviceProfile& device_profile();
+    bool is_wormhole();
+    bool is_blackhole();
+
+}  // namespace ktt::bridge::detail

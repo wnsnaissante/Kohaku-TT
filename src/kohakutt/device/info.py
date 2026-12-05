@@ -1,9 +1,43 @@
 """Facts about a live tt mesh (chip count, compute grid) and the native layer's
 process-wide counters."""
 
+from typing import NamedTuple
+
 import torch
 
 from kohakutt.device.session import live_index
+
+
+class DeviceProfile(NamedTuple):
+    """Per-chip grid, allocator capacity (bytes), clock (Hz) and DRAM bandwidth
+    (bytes/s). Clock and bandwidth are nominal, or zero for an unknown architecture."""
+
+    arch: str
+    grid_x: int
+    grid_y: int
+    dram_banks: int
+    l1_bank_size: int
+    dram_total_bytes: int
+    clock_hz: float
+    dram_bw_bps: float
+
+
+def device_profile(device=None) -> DeviceProfile:
+    """Read the open mesh's profile. dram_total_bytes is allocatable DRAM per chip."""
+    live_index(device)
+    return DeviceProfile(*torch.ops.ktt.device_profile())
+
+
+def panels(device=None):
+    """Inclusive logical column spans that are physically contiguous on every chip."""
+    live_index(device)
+    return tuple(map(tuple, torch.ops.ktt.device_panels(False)))
+
+
+def row_panels(device=None):
+    """Inclusive logical row spans that are physically contiguous on every chip."""
+    live_index(device)
+    return tuple(map(tuple, torch.ops.ktt.device_panels(True)))
 
 
 def mesh_size(device=None):

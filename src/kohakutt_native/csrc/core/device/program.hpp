@@ -55,6 +55,13 @@ namespace ktt::bridge::program {
     // one).
     const std::vector<std::pair<uint32_t, uint32_t>>& panels();
 
+    // Analogous physical Y spans of the workers in logical column zero.
+    const std::vector<std::pair<uint32_t, uint32_t>>& row_panels();
+    bool mcast_split_y();
+    // With KTT_MCAST_SPLIT_Y=1 at open, restrict rectangular multicasts to the
+    // first contiguous row span. All logical rows are available by default.
+    tt::tt_metal::CoreCoord multicast_grid();
+
     // Host-time phases of an own program before its enqueue.
     enum class Phase { Alloc, Args };
 

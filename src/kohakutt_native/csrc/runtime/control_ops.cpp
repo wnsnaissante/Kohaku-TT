@@ -12,7 +12,6 @@
 #include "core/torch/constants.hpp"
 #include "core/torch/contract.hpp"
 #include "core/torch/mesh_rules.hpp"
-#include "core/device/device.hpp"
 #include "core/device/tt_bridge.hpp"
 
 namespace ktt {
@@ -39,6 +38,22 @@ namespace ktt {
 
         std::vector<int64_t> compute_grid() {
             return bridge::compute_grid();
+        }
+
+        auto device_profile() {
+            const auto p = bridge::device_profile();
+            return (
+                std::make_tuple(
+                    p.arch_name,
+                    p.grid_x,
+                    p.grid_y,
+                    p.dram_banks,
+                    p.l1_bank_size,
+                    p.dram_total_bytes,
+                    p.clock_hz,
+                    p.dram_bw_bps
+                )
+            );
         }
 
         int64_t cb_budget() {
@@ -363,6 +378,11 @@ namespace ktt {
         m.def("close() -> ()", &close_mesh);
         m.def("mark_exiting(bool close_device=False) -> ()", &mark_exiting);
         m.def("mesh_size() -> int", &mesh_size);
+        m.def(
+            "device_profile() -> (str, int, int, int, int, int, float, float)",
+            &device_profile
+        );
+        m.def("device_panels(bool rows) -> int[][]", &bridge::device_panels);
         m.def("compute_grid() -> int[]", &compute_grid);
         m.def("cb_budget() -> int", &cb_budget);
         m.def("synchronize() -> ()", &synchronize);

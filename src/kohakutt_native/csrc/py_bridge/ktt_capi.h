@@ -21,6 +21,15 @@ KTT_API int ktt_is_open(void);
 KTT_API int ktt_synchronize(void);
 KTT_API int ktt_mark_exiting(void);
 KTT_API int ktt_mesh_size(void);
+
+/* Per-chip profile. dram_total_bytes is allocatable DRAM across all banks. */
+typedef struct {
+    char arch[16];
+    int64_t grid_x, grid_y, dram_banks, l1_bank_size, dram_total_bytes;
+    double clock_hz, dram_bw_bps;
+} ktt_device_profile_info;
+
+KTT_API int ktt_device_profile(ktt_device_profile_info* out);
 /* out[13]: uploads downloads ops op_ns programs desc_hits alloc_ns args_ns desc_ns
  * enqueue_ns program_entries kernel_compiles, (12 used). */
 KTT_API int ktt_counters(int64_t* out);

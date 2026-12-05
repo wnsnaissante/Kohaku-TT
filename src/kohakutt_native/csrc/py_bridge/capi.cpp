@@ -126,6 +126,27 @@ int ktt_mesh_size(void) {
     });
 }
 
+int ktt_device_profile(ktt_device_profile_info* out) {
+    return guard_i([&] {
+        if (!out) {
+            throw std::invalid_argument("ktt_device_profile: missing output");
+        }
+        const auto p = br::device_profile();
+        *out = {
+            {},
+            p.grid_x,
+            p.grid_y,
+            p.dram_banks,
+            p.l1_bank_size,
+            p.dram_total_bytes,
+            p.clock_hz,
+            p.dram_bw_bps
+        };
+        p.arch_name.copy(out->arch, sizeof(out->arch) - 1);
+        return 0;
+    });
+}
+
 int ktt_counters(int64_t* out) {
     return guard_i([&] {
         const auto c = br::counters();

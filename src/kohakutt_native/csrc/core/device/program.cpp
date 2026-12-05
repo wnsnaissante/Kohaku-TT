@@ -1,5 +1,6 @@
 // Helpers shared by Kohaku-TT's own Metalium program builders.
 #include "core/device/program.hpp"
+#include "core/device/device.hpp"
 
 #include <dlfcn.h>
 
@@ -95,59 +96,77 @@ namespace ktt::bridge::program {
 
     namespace {
 
-        // Panel spans of the open device: computed on first use, dropped at close.
-        std::optional<std::vector<std::pair<uint32_t, uint32_t>>>& panels_cache() {
-            static auto*
-                cache = new std::optional<std::vector<std::pair<uint32_t, uint32_t>>>();
-            return *cache;
+        using Spans = std::vector<std::pair<uint32_t, uint32_t>>;
+        std::optional<Spans> column_spans, row_spans;
+
+        Spans physical_spans(bool rows) {
+            auto* mesh = detail::device();
+            const auto grid = mesh->compute_with_storage_grid_size();
+            const uint32_t count = rows ? grid.y : grid.x;
+            std::vector<bool> breaks(count, false);
+            for (auto* chip : mesh->get_devices()) {
+                const auto& soc = (
+                    tt::tt_metal::MetalContext::instance().get_cluster().get_soc_desc(
+                        chip->id()
+                    )
+                );
+                uint32_t previous = 0;
+                for (uint32_t i = 0; i < count; ++i) {
+                    const auto t = chip->worker_core_from_logical_core({
+                        rows ? 0 : i,
+                        rows ? i : 0
+                    });
+                    const auto phys = (
+                        soc.translate_coord_to(
+                            tt::umd::CoreCoord(
+                                t.x, t.y, tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED
+                            ),
+                            tt::CoordSystem::NOC0
+                        )
+                    );
+                    const uint32_t coord = rows ? phys.y : phys.x;
+                    if (i == 0 || coord != previous + 1) {
+                        breaks[i] = true;
+                    }
+                    previous = coord;
+                }
+            }
+            Spans spans;
+            for (uint32_t i = 0; i < count; ++i) {
+                if (i == 0 || breaks[i]) {
+                    spans.emplace_back(i, i);
+                } else {
+                    spans.back().second = i;
+                }
+            }
+            return spans;
         }
 
     }  // namespace
 
     const std::vector<std::pair<uint32_t, uint32_t>>& panels() {
-        auto& cache = panels_cache();
-        if (cache) {
-            return *cache;
+        if (!column_spans) {
+            column_spans = physical_spans(false);
         }
-        cache = [] {
-            const auto& mesh = detail::device();
-            const auto grid = mesh->compute_with_storage_grid_size();
-            std::vector<bool> breaks(grid.x, false);
-            for (auto* chip : mesh->get_devices()) {
-                const auto& soc = (tt::tt_metal::MetalContext::instance()
-                                       .get_cluster()
-                                       .get_soc_desc(chip->id()));
-                auto phys_x = [&](uint32_t x) {
-                    const auto t = mesh->worker_core_from_logical_core({x, 0});
-                    return soc
-                        .translate_coord_to(
-                            tt::umd::CoreCoord(
-                                t.x,
-                                t.y,
-                                tt::CoreType::TENSIX,
-                                tt::CoordSystem::TRANSLATED
-                            ),
-                            tt::CoordSystem::NOC0
-                        )
-                        .x;
-                };
-                for (uint32_t x = 1; x < grid.x; ++x) {
-                    if (phys_x(x) != phys_x(x - 1) + 1) {
-                        breaks[x] = true;
-                    }
-                }
-            }
-            std::vector<std::pair<uint32_t, uint32_t>> spans;
-            for (uint32_t x = 0; x < grid.x; ++x) {
-                if (x == 0 || breaks[x]) {
-                    spans.emplace_back(x, x);
-                } else {
-                    spans.back().second = x;
-                }
-            }
-            return spans;
-        }();
-        return *cache;
+        return *column_spans;
+    }
+
+    const std::vector<std::pair<uint32_t, uint32_t>>& row_panels() {
+        if (!row_spans) {
+            row_spans = physical_spans(true);
+        }
+        return *row_spans;
+    }
+
+    bool mcast_split_y() {
+        return detail::device_profile().split_mcast_y;
+    }
+
+    tt::tt_metal::CoreCoord multicast_grid() {
+        const auto& p = detail::device_profile();
+        const uint32_t rows =
+            mcast_split_y() ? row_panels().front().second + 1 : p.grid_y;
+        return {static_cast<uint32_t>(p.grid_x), rows};
     }
 
     namespace {
@@ -818,7 +837,8 @@ namespace ktt::bridge::program {
         desc_cache().clear();
         retired_workloads().clear();
         own_program_count() = 0;
-        panels_cache().reset();
+        column_spans.reset();
+        row_spans.reset();
     }
 
     std::vector<HandlePtr> run_on_stream(

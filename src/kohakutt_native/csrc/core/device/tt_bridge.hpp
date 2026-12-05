@@ -156,6 +156,24 @@ namespace ktt::bridge {
     bool never_computed(const HandlePtr& h);
     int mesh_size();
 
+    struct DeviceProfileInfo {
+        std::string arch_name;
+        int64_t grid_x, grid_y, dram_banks, l1_bank_size, dram_total_bytes;
+        double clock_hz, dram_bw_bps;
+    };
+
+    DeviceProfileInfo device_profile();
+    std::vector<std::vector<int64_t>> device_panels(bool rows);
+
+    // One "name count alloc_ns args_ns enqueue_ns" line per device operation launched
+    // since open or the last reset, with KTT_LAUNCH_PHASES=1 at open (else empty):
+    // start to the last output allocation, to the first program (hash, cache lookup,
+    // runtime arguments), to the end (mesh workload enqueue).
+    std::vector<std::string> launch_phases();
+
+    // Clears the launch_phases() totals.
+    void reset_launch_phases();
+
     // The compute (Tensix) grid of one chip: {columns, rows}.
     std::vector<int64_t> compute_grid();
 
@@ -787,7 +805,7 @@ namespace ktt::bridge {
     std::pair<HandlePtr, HandlePtr> group_norm_moments(const HandlePtr& x);
     // From the moments, weight / bias [C] (null when absent), `count` elements per
     // group: {a, b} per (n, c) and {mean, rstd} as `out` [N, groups].
-    std::array<HandlePtr, 4> group_norm_stats(
+    std::optional<std::array<HandlePtr, 4>> group_norm_stats(
         const HandlePtr& s1,
         const HandlePtr& s2,
         const HandlePtr& weight,
