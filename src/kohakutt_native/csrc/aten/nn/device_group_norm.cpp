@@ -26,7 +26,7 @@ namespace ktt::bridge {
         return out;
     }
 
-    std::array<HandlePtr, 4> group_norm_stats(
+    std::optional<std::array<HandlePtr, 4>> group_norm_stats(
         const HandlePtr& s1,
         const HandlePtr& s2,
         const HandlePtr& weight,
@@ -45,7 +45,8 @@ namespace ktt::bridge {
             detail::make_handle(per_group, out)
         };
         detail::counters().ops++;
-        detail::submit([=] {
+        bool fits = false;
+        detail::run_sync([&] {
             using tt::tt_metal::Layout;
             const auto tiled = [](const HandlePtr& h) -> std::optional<ttnn::Tensor> {
                 if (!h) {
@@ -58,24 +59,33 @@ namespace ktt::bridge {
                 );
             };
             const auto w = tiled(weight), b = tiled(bias);
-            auto st = (ktt_group_norm::stats(
-                s1->tensor,
-                s2->tensor,
-                w ? &*w : nullptr,
-                b ? &*b : nullptr,
-                static_cast<uint32_t>(groups),
-                static_cast<float>(count),
-                static_cast<float>(eps),
-                detail::to_ttnn(out)
-            ));
-            r[0]->tensor = st.a;
-            r[1]->tensor = st.b;
-            r[2]->tensor = st.mean;
-            r[3]->tensor = st.rstd;
+            auto st = (
+                ktt_group_norm::stats(
+                    s1->tensor,
+                    s2->tensor,
+                    w ? &*w : nullptr,
+                    b ? &*b : nullptr,
+                    static_cast<uint32_t>(groups),
+                    static_cast<float>(count),
+                    static_cast<float>(eps),
+                    detail::to_ttnn(out)
+                )
+            );
+            if (!st) {
+                return;
+            }
+            fits = true;
+            r[0]->tensor = st->a;
+            r[1]->tensor = st->b;
+            r[2]->tensor = st->mean;
+            r[3]->tensor = st->rstd;
             for (const auto& h : r) {
                 detail::check_shape(*h);
             }
         });
+        if (!fits) {
+            return std::nullopt;
+        }
         return r;
     }
 

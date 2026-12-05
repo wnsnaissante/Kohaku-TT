@@ -42,7 +42,8 @@ namespace ktt::bridge::ktt_gemm {
         uint32_t w_tile,
         uint32_t gx,
         uint32_t gy,
-        uint32_t budget
+        uint32_t budget,
+        bool has_bias = false
     );
 
     // True when this kernel takes a (bf16 TILE [..., M, K]) @ w (2-D TILE, bf16 / bfp8

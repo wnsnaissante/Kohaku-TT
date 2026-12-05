@@ -757,15 +757,26 @@ namespace ktt {
             if (own && input.dim() == 4) {
                 const auto x_h = dense(op, input);
                 auto [h1, h2] = bridge::group_norm_moments(x_h);
-                auto st = (bridge::group_norm_stats(
-                    h1, h2, opt(weight), opt(bias), groups, count, eps, to_bridge(dtype)
-                ));
-                auto h = bridge::group_norm_affine(x_h, st[0], st[1]);
-                return {
-                    wrap_output(h, input.sizes().vec(), dtype),
-                    wrap_output(st[2], {n, groups}, dtype),
-                    wrap_output(st[3], {n, groups}, dtype)
-                };
+                auto st = (
+                    bridge::group_norm_stats(
+                        h1,
+                        h2,
+                        opt(weight),
+                        opt(bias),
+                        groups,
+                        count,
+                        eps,
+                        to_bridge(dtype)
+                    )
+                );
+                if (st) {
+                    auto h = bridge::group_norm_affine(x_h, (*st)[0], (*st)[1]);
+                    return {
+                        wrap_output(h, input.sizes().vec(), dtype),
+                        wrap_output((*st)[2], {n, groups}, dtype),
+                        wrap_output((*st)[3], {n, groups}, dtype)
+                    };
+                }
             }
             auto x = input.to(opmath);
             auto s1 = spatial.empty() ? x : x.sum(spatial);

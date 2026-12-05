@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include <ttnn/tensor/tensor.hpp>
@@ -21,7 +22,7 @@ namespace ktt::bridge::ktt_group_norm {
     // s1, s2: moments() of [N, C, ...]; weight, bias: TILE bf16 / fp32 [1, C] or null.
     // Returns per plane a = rstd w, b = bias - mean a (TILE fp32 [N, C, 1, 1]) and
     // mean, rstd per (n, group) (TILE [N, groups] in `out`), count elements per group.
-    Stats stats(
+    std::optional<Stats> stats(
         const ttnn::Tensor& s1,
         const ttnn::Tensor& s2,
         const ttnn::Tensor* weight,

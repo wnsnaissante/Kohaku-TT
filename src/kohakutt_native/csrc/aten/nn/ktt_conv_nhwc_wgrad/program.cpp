@@ -392,7 +392,7 @@ namespace ktt::bridge::ktt_conv_nhwc_wgrad {
         }
 
         Grid grid_of() {
-            const auto size = detail::device()->compute_with_storage_grid_size();
+            const auto size = program::multicast_grid();
             return Grid{
                 static_cast<uint32_t>(size.x),
                 static_cast<uint32_t>(size.y),

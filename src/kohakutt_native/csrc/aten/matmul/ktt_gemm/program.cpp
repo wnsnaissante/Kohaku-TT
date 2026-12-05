@@ -37,19 +37,19 @@ namespace ktt::bridge::ktt_gemm {
         }
 
         // Circular-buffer bytes per core: double-buffered A and W blocks, two output
-        // subblocks, the fp32 partials block when K takes more than one block.
-        uint32_t l1_bytes(
+        // subblocks, optional double-buffered bias, and fp32 partials for split K.
+        uint64_t l1_bytes(
             uint32_t bm,
             uint32_t bn,
             uint32_t kb,
             uint32_t nk,
             uint32_t sub,
-            uint32_t w_tile
+            uint32_t w_tile,
+            bool has_bias
         ) {
-            return (
-                2 * bm * kb * kTile + 2 * kb * bn * w_tile + 2 * sub * kTile +
-                (nk > 1 ? bm * bn * kPartTile : 0)
-            );
+            return 2ull * bm * kb * kTile + 2ull * kb * bn * w_tile +
+                2ull * sub * kTile + (nk > 1 ? uint64_t{bm} * bn * kPartTile : 0) +
+                (has_bias ? 2ull * bn * kTile : 0);
         }
 
         // Subblocks with fp32 Dst in half-sync mode (at most 4 tiles), the ones with
@@ -132,7 +132,8 @@ namespace ktt::bridge::ktt_gemm {
             uint32_t w_tile,
             uint32_t gx,
             uint32_t gy,
-            uint32_t budget
+            uint32_t budget,
+            bool has_bias
         ) {
             Plan p;
             p.one_d = m.one_d;
@@ -140,12 +141,15 @@ namespace ktt::bridge::ktt_gemm {
             p.bm = m.bm, p.bn = m.bn, p.nbh = m.nbh, p.nbw = m.nbw;
             p.kb = std::min(m.kb, kt), p.nk = ceil_div(kt, p.kb), p.sh = m.sh,
             p.sw = m.sw;
-            p.l1 = l1_bytes(p.bm, p.bn, p.kb, p.nk, p.sh * p.sw, w_tile);
+            const auto l1 = (
+                l1_bytes(p.bm, p.bn, p.kb, p.nk, p.sh * p.sw, w_tile, has_bias)
+            );
             const bool whole =
                 (p.bm > 0 && p.bn > 0 && p.kb > 0 && p.sh > 0 && p.sw > 0 &&
                  p.sh * p.sw <= 4 && p.bm % p.sh == 0 && p.bn % p.sw == 0);
-            if (whole && p.l1 <= budget && p.bm * p.nbh >= p.pcm &&
+            if (whole && l1 <= budget && p.bm * p.nbh >= p.pcm &&
                 p.bn * p.nbw >= p.pcn) {
+                p.l1 = l1;
                 return p;
             }
             return std::nullopt;
@@ -160,7 +164,8 @@ namespace ktt::bridge::ktt_gemm {
         uint32_t w_tile,
         uint32_t gx,
         uint32_t gy,
-        uint32_t budget
+        uint32_t budget,
+        bool has_bias
     ) {
         // KTT_GEMM_PLAN="1d,bm,bn,nbh,nbw,kb,sh,sw" (kernel tuning): that config when
         // valid.
@@ -186,14 +191,17 @@ namespace ktt::bridge::ktt_gemm {
                     w_tile,
                     gx,
                     gy,
-                    budget
+                    budget,
+                    has_bias
                 );
             }
         }
         // The measured config when it fits.
         if (w_tile == kTile) {
             if (const auto it = measured().find({mt, kt, nt}); it != measured().end()) {
-                if (auto p = fixed(it->second, mt, kt, nt, w_tile, gx, gy, budget)) {
+                if (auto p = fixed(
+                        it->second, mt, kt, nt, w_tile, gx, gy, budget, has_bias
+                    )) {
                     return p;
                 }
             }
@@ -242,8 +250,8 @@ namespace ktt::bridge::ktt_gemm {
             }
             for (const uint32_t kb_max : {16u, 8u, 4u, 2u, 1u}) {
                 const uint32_t kb = std::min(kb_max, kt), nk = ceil_div(kt, kb);
-                const uint32_t l1 = l1_bytes(
-                    bm, bn, kb, nk, sub.first * sub.second, w_tile
+                const auto l1 = (
+                    l1_bytes(bm, bn, kb, nk, sub.first * sub.second, w_tile, has_bias)
                 );
                 if (l1 <= budget) {
                     p.bm = bm, p.bn = bn, p.nbh = nbh, p.nbw = nbw, p.kb = kb,
@@ -300,9 +308,13 @@ namespace ktt::bridge::ktt_gemm {
                                              : tt::DataFormat::Float16_b);
         const uint32_t w_tile = tt::tile_size(w_format);
         const auto& mesh = detail::device();
-        const auto grid = mesh->compute_with_storage_grid_size();
-        const uint32_t y0 = stream ? stream->y0 : 0,
-                       gy = static_cast<uint32_t>(grid.y) - y0;
+        const auto grid = program::multicast_grid();
+        const uint32_t y0 = stream ? stream->y0 : 0;
+        if (y0 >= grid.y || (bias && stream)) {
+            return std::nullopt;
+        }
+        const uint32_t gy = grid.y - y0;
+        const bool has_bias = bias != nullptr;
         const uint32_t parts = stream ? stream->parts : 1;
 
         // The output first: in L1 it lowers the free span the plan must fit.
@@ -313,15 +325,15 @@ namespace ktt::bridge::ktt_gemm {
         constexpr uint32_t kBudgetClass = 32 * 1024;
         const uint32_t budget = program::cb_budget() / kBudgetClass * kBudgetClass;
         static std::mutex mutex;
-        static std::map<std::array<uint32_t, 7>, std::optional<Plan>> plans;
+        static std::map<std::array<uint32_t, 8>, std::optional<Plan>> plans;
         std::optional<Plan> p;
         {
-            const std::array<uint32_t, 7> id = {
-                mt, kt, nt, w_tile, static_cast<uint32_t>(grid.x), gy, budget
+            const std::array<uint32_t, 8> id = {
+                mt, kt, nt, w_tile, static_cast<uint32_t>(grid.x), gy, budget, has_bias
             };
             std::lock_guard lock(mutex);
             if (std::getenv("KTT_GEMM_PLAN")) {
-                p = plan(mt, kt, nt, w_tile, grid.x, gy, budget);
+                p = plan(mt, kt, nt, w_tile, grid.x, gy, budget, has_bias);
                 if (std::getenv("KTT_GEMM_TRACE")) {
                     std::fprintf(
                         stderr, "ktt_gemm forced: %s\n", p ? p->str().c_str() : "none"
@@ -330,8 +342,13 @@ namespace ktt::bridge::ktt_gemm {
             } else if (const auto hit = plans.find(id); hit != plans.end()) {
                 p = hit->second;
             } else {
-                p = plans.emplace(id, plan(mt, kt, nt, w_tile, grid.x, gy, budget))
-                        .first->second;
+                p = (
+                    plans
+                        .emplace(
+                            id, plan(mt, kt, nt, w_tile, grid.x, gy, budget, has_bias)
+                        )
+                        .first->second
+                );
                 static const bool trace = std::getenv("KTT_GEMM_TRACE") != nullptr;
                 if (trace) {
                     std::fprintf(
@@ -347,8 +364,7 @@ namespace ktt::bridge::ktt_gemm {
                 }
             }
         }
-        // A bias block (bn tiles, double-buffered) beside the plan's buffers.
-        if (!p || (bias && (stream || p->l1 + 2 * p->bn * kTile > budget))) {
+        if (!p) {
             return std::nullopt;
         }
         if (stream) {
@@ -357,6 +373,13 @@ namespace ktt::bridge::ktt_gemm {
                 p->kb /= 2;
             }
             p->nk = kt / p->kb;
+            const auto l1 = (
+                l1_bytes(p->bm, p->bn, p->kb, p->nk, p->sh * p->sw, w_tile, has_bias)
+            );
+            if (l1 > budget) {
+                return std::nullopt;
+            }
+            p->l1 = l1;
             if (p->one_d || kt % p->kb != 0 || p->nk % parts != 0) {
                 return std::nullopt;
             }

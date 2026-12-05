@@ -8,6 +8,7 @@ import math
 import torch
 
 import kohakutt.dsl.metal as km
+from kohakutt.dsl.metal.bridge import l1_free
 
 f = km.sfpu
 _x, _y, _c, _s = f.operands(4)
@@ -142,12 +143,14 @@ def rope_program(
             cb_out.pop(dt)
 
 
-def plan(x, cos):
+def _shape_plan(x, cos):
     """(runtime values, statics) of rope_program for x [..., S, D] and cos / sin of
     shape [..., S, D] broadcasting to x by whole leading slices; None when they do
     not (or D is odd or past 256)."""
+    if x.dim() < 2 or cos.dim() < 2:
+        return None
     d, s = x.shape[-1], x.shape[-2]
-    if x.dim() < 2 or cos.dim() < 2 or d % 2 or d > 256:
+    if d % 2 or d > 256:
         return None
     if tuple(cos.shape[-2:]) != (s, d) or cos.dim() > x.dim():
         return None
@@ -170,14 +173,33 @@ def plan(x, cos):
     return values, {"dt": math.ceil(d / 32)}
 
 
-SCHEMA = "ktt_fusion::rope(Tensor x, Tensor cos, Tensor sin, int form) -> Tensor"
+def _fits(dt, cos, sin):
+    # BF16 R, x and output; the two angle rings may have FP32 pages.
+    pages = dt * dt + 4 * dt
+    angles = 2 * dt * 1024 * (cos.element_size() + sin.element_size())
+    budget = l1_free()
+    return budget is None or pages * 2048 + angles + 32 * 1024 <= budget
 
 
-@km.op(SCHEMA, rope_program)
+def plan(x, cos):
+    """Shape and buffer plan for graph fusion, or None to keep the original ops."""
+    planned = _shape_plan(x, cos)
+    if planned is None or x.device.type in ("cpu", "meta"):
+        return planned
+    if _fits(planned[1]["dt"], cos, cos):
+        return planned
+    return None
+
+
+_SIGNATURE = "(Tensor x, Tensor cos, Tensor sin, int form) -> Tensor"
+SCHEMA = "ktt_fusion::rope" + _SIGNATURE
+
+
+@km.op("ktt_fusion::_rope_program" + _SIGNATURE, rope_program)
 def rope(x, cos, sin, form):
     """The launch of x * cos + rotate(x) * sin for tt tensors (x bf16; cos, sin bf16
     or fp32 of one shape); form 0 rotates halves, 1 interleaved pairs."""
-    planned = plan(x, cos) if tuple(sin.shape) == tuple(cos.shape) else None
+    planned = _shape_plan(x, cos) if tuple(sin.shape) == tuple(cos.shape) else None
     if planned is None or x.dtype != torch.bfloat16 or form not in (0, 1):
         raise ValueError("ktt_fusion.rope: x bf16 [..., S, D], cos / sin [..., S, D]")
     values, statics = planned
@@ -187,3 +209,27 @@ def rope(x, cos, sin, form):
         runtime=values,
         static={**statics, "form": int(form)},
     )
+
+
+# A compiled graph can outlive the L1 occupancy under which it was fused.
+_library = torch.library.Library("ktt_fusion", "FRAGMENT")
+_library.define("rope" + _SIGNATURE)
+rope.op = torch.ops.ktt_fusion.rope
+
+
+@torch.library.impl(_library, "rope", "PrivateUse1")
+def _dispatch(x, cos, sin, form):
+    call = rope(x, cos, sin, form)
+    if _fits(call.static["dt"], cos, sin):
+        return torch.ops.ktt_fusion._rope_program(x, cos, sin, form)
+    if form == 0:
+        first, second = x.chunk(2, dim=-1)
+        rotated = torch.cat((-second, first), dim=-1)
+    else:
+        rotated = torch.stack((-x[..., 1::2], x[..., ::2]), dim=-1).flatten(-2)
+    return (x.float() * cos + rotated.float() * sin).to(x.dtype)
+
+
+@torch.library.register_fake("ktt_fusion::rope")
+def _fake(x, cos, sin, form):
+    return torch.empty_like(x, memory_format=torch.contiguous_format)

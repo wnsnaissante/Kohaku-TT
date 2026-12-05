@@ -23,8 +23,12 @@ namespace ktt::bridge::ktt_conv {
 
         constexpr uint32_t kTile = 2048;       // bf16 tile bytes
         constexpr uint32_t kRowsPerPage = 32;  // pixel rows per page of to_rows()
+
         // L1 bytes per core for the conv's circular buffers.
-        constexpr uint32_t kBudget = 900 * 1024;
+        uint64_t budget() {
+            return std::min<uint64_t>(900ull * 1024, program::cb_budget());
+        }
+
         // Runtime args the kernel sources read, per core and common: reader, writer,
         // compute.
         constexpr uint32_t kReaderArgs = 4, kWriterArgs = 4, kComputeArgs = 2;
@@ -36,14 +40,14 @@ namespace ktt::bridge::ktt_conv {
                            kRowsIn1dCommon = 11, kRowsOut1dCommon = 10;
 
         // CB bytes of a core with nt column tiles.
-        uint32_t cb_bytes(const Geometry& g, uint32_t nt) {
-            const uint32_t ct = g.c / 32, k = g.kh * g.kw * ct;
+        uint64_t cb_bytes(const Geometry& g, uint32_t nt) {
+            const uint64_t ct = g.c / 32, k = uint64_t{g.kh} * g.kw * ct;
             return (k * nt + 2 * ct + k + 2 * nt) * kTile;
         }
 
         // Bytes of the reader's two window sets (kh windows of 32 + (kw - 1) dw rows).
-        uint32_t window_bytes(const Geometry& g) {
-            return 2 * g.kh * (32 + (g.kw - 1) * g.dw) * g.c * 2;
+        uint64_t window_bytes(const Geometry& g) {
+            return 4ull * g.kh * (32 + uint64_t{g.kw - 1} * g.dw) * g.c;
         }
 
         // Tile rows per layout unit (8, 4 or 2): the fewest that give the grid's cores
@@ -72,15 +76,16 @@ namespace ktt::bridge::ktt_conv {
 
     std::optional<uint32_t> columns_per_core(const Geometry& g) {
         const uint32_t ot = (g.o + 31) / 32;
+        const auto limit = budget();
         for (uint32_t nt : {4u, 2u, 1u}) {
-            if (nt <= ot && cb_bytes(g, nt) <= kBudget) {
+            if (nt <= ot && cb_bytes(g, nt) <= limit) {
                 return nt;
             }
         }
         return std::nullopt;
     }
 
-    ttnn::Tensor run(
+    std::optional<ttnn::Tensor> run(
         const ttnn::Tensor& x_rows,
         const ttnn::Tensor& w,
         const Geometry& g,
@@ -88,7 +93,11 @@ namespace ktt::bridge::ktt_conv {
     ) {
         using namespace tt::tt_metal;
         const uint32_t ct = g.c / 32, ot = (g.o + 31) / 32;
-        const uint32_t nt = *columns_per_core(g);
+        const auto cols = columns_per_core(g);
+        if (!cols) {
+            return std::nullopt;
+        }
+        const uint32_t nt = *cols;
         const uint32_t out_rows = g.n * g.oh * g.wp;
         const uint32_t mt = (out_rows + 31) / 32;
         const uint32_t in_rows = g.n * g.hp * g.wp;
@@ -101,7 +110,11 @@ namespace ktt::bridge::ktt_conv {
             MemoryConfig{}
         );
         program::mark(program::Phase::Alloc);
+        const uint32_t window =
+            (window_enabled() && g.kw > 1 &&
+             cb_bytes(g, nt) + window_bytes(g) <= budget());
         program::Key key("ktt_conv");
+        key.add(nt).add(window);
         key.add(x_rows).add(w).add(out).add(static_cast<int64_t>(config.math_fidelity));
         for (
             const int64_t v : {g.n, g.c, g.hp, g.wp, g.o, g.kh, g.kw, g.dh, g.dw, g.oh}
@@ -186,23 +199,21 @@ namespace ktt::bridge::ktt_conv {
                     tiles_cb(16, 2 * width, CoreRangeSet(on).merge_ranges())
                 );
             }
-            const uint32_t window =
-                (window_enabled() && g.kw > 1 &&
-                 cb_bytes(g, nt) + window_bytes(g) <= kBudget);
             if (window) {
+                const auto bytes = static_cast<uint32_t>(window_bytes(g));
                 desc.cbs.push_back(
                     CBDescriptor{
-                        .total_size = window_bytes(g),
+                        .total_size = bytes,
                         .core_ranges = range,
                         .format_descriptors = {CBFormatDescriptor{
                             .buffer_index = 3,
                             .data_format = bf16,
-                            .page_size = window_bytes(g)
+                            .page_size = bytes
                         }}
                     }
                 );
                 // Two window sets addressed from the base.
-                rings.push_back({.cb = 3, .written = window_bytes(g)});
+                rings.push_back({.cb = 3, .written = bytes});
             }
 
             const uint32_t row_bytes = g.c * 2;
@@ -288,7 +299,7 @@ namespace ktt::bridge::ktt_conv {
 
     bool columns_fit(const Columns& g) {
         // CB 0 and CB 16: two units of Ct tiles each.
-        return g.cp % 32 == 0 && g.cp > 0 && 4 * (g.cp / 32) * kTile <= kBudget;
+        return g.cp % 32 == 0 && g.cp > 0 && 4ull * (g.cp / 32) * kTile <= budget();
     }
 
     ttnn::Tensor to_columns(

@@ -18,8 +18,7 @@
 namespace ktt::bridge::ktt_matmul {
     namespace {
 
-        constexpr uint32_t kTile = 2048;          // bf16 tile bytes
-        constexpr uint32_t kBudget = 900 * 1024;  // CB bytes per core
+        constexpr uint32_t kTile = 2048;  // bf16 tile bytes
         // Runtime args the kernel sources read, per core and common: reader, the conv
         // writer, compute.
         constexpr uint32_t kReaderArgs = 4, kWriterArgs = 4, kComputeArgs = 2;
@@ -36,27 +35,13 @@ namespace ktt::bridge::ktt_matmul {
 
     }  // namespace
 
-    std::optional<uint32_t> columns_per_core(
-        uint32_t kt, uint32_t nt, uint32_t w_tile
-    ) {
-        for (uint32_t cols : {4u, 2u, 1u}) {
-            if (cols <= nt && cb_bytes(kt, cols, w_tile) <= kBudget) {
-                return cols;
-            }
-        }
-        return std::nullopt;
-    }
-
-    uint32_t l1_bytes(uint32_t kt, uint32_t nt, uint32_t w_tile) {
-        return cb_bytes(kt, *columns_per_core(kt, nt, w_tile), w_tile);
-    }
-
-    ttnn::Tensor run(
+    std::optional<ttnn::Tensor> run(
         const ttnn::Tensor& a,
         const ttnn::Tensor& w,
         bool w_nk,
         const tt::tt_metal::MemoryConfig& memory,
-        const ttnn::ComputeKernelConfig& config
+        const ttnn::ComputeKernelConfig& config,
+        int64_t budget
     ) {
         using namespace tt::tt_metal;
         const auto& s = a.logical_shape();
@@ -75,18 +60,32 @@ namespace ktt::bridge::ktt_matmul {
         const uint32_t mt = slices * ((m + 31) / 32);
         const bool bfp8 = w.dtype() == DataType::BFLOAT8_B;
         const uint32_t w_tile = bfp8 ? 1088 : kTile;
-        const uint32_t nt = *columns_per_core(kt, ntot, w_tile);
         const uint32_t kc = chunk(kt);
-        auto out = (ttnn::empty(
-            ttnn::Shape(dims),
-            DataType::BFLOAT16,
-            Layout::TILE,
-            detail::device(),
-            memory
-        ));
+        auto out = (
+            ttnn::empty(
+                ttnn::Shape(dims),
+                DataType::BFLOAT16,
+                Layout::TILE,
+                detail::device(),
+                memory
+            )
+        );
+        const auto limit = std::min<uint64_t>(900ull * 1024, program::cb_budget());
+        uint32_t nt = 0;
+        for (uint32_t cols : {4u, 2u, 1u}) {
+            const int64_t bytes = cb_bytes(kt, cols, w_tile);
+            if (cols <= ntot && bytes <= budget &&
+                static_cast<uint64_t>(bytes) <= limit) {
+                nt = cols;
+                break;
+            }
+        }
+        if (nt == 0) {
+            return std::nullopt;
+        }
         program::mark(program::Phase::Alloc);
         program::Key key("ktt_matmul");
-        key.add(a).add(w).add(out).add(w_nk).add(
+        key.add(a).add(w).add(out).add(nt).add(w_nk).add(
             static_cast<int64_t>(config.math_fidelity)
         );
         return program::launch(key, {a, w, out}, [&] {

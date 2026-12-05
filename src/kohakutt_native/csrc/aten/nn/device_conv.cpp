@@ -193,17 +193,22 @@ namespace ktt::bridge {
             if (mode == "0" || !program::own_kernels_enabled() ||
                 !own_layout_enabled() || x->dtype != DType::BFloat16 ||
                 w->dtype != DType::BFloat16 || weight_format != DType::BFloat16 ||
-                g.c % 32 != 0 || !ktt_conv::columns_fit(cg)) {
+                g.c % 32 != 0) {
                 return false;
             }
             const int64_t rows = (int64_t{cg.n} * cg.oh * cg.ow + 31) / 32 * 32;
             if (rows * cg.kh * cg.kw * cg.cp * 2 > kColumnsMax) {
                 return false;
             }
-            if (mode == "all") {
-                return true;
+            bool fits = false;
+            std::optional<uint32_t> nt;
+            detail::run_sync([&] {
+                fits = ktt_conv::columns_fit(cg);
+                nt = ktt_conv::columns_per_core(g);
+            });
+            if (!fits || mode == "all") {
+                return fits;
             }
-            const auto nt = ktt_conv::columns_per_core(g);
             if (cg.sh != 1 || cg.sw != 1 || !nt) {
                 return true;
             }
@@ -214,7 +219,7 @@ namespace ktt::bridge {
         // ktt_conv: channels-last zero-padded input rows [N Hp Wp, C] (row-major), the
         // tap-major weight [KH KW C, O] (cached per weight handle: no size in it),
         // output [N OH Wp, O] cropped to OW columns and back to [N, O, OH, OW].
-        ttnn::Tensor own_conv(
+        std::optional<ttnn::Tensor> own_conv(
             const HandlePtr& x,
             const HandlePtr& w,
             const ktt_conv::Geometry& g,
@@ -256,7 +261,11 @@ namespace ktt::bridge {
             const auto matrix = tap_matrix(
                 w, g.kh * g.kw * g.c, g.o, epoch, writes, in_capture, written
             );
-            auto out = ktt_conv::run(rows, matrix, g, config);
+            const auto result = ktt_conv::run(rows, matrix, g, config);
+            if (!result) {
+                return std::nullopt;
+            }
+            const auto& out = *result;
             if (own_layout) {
                 return (
                     ktt_conv::to_nchw(out, g, u32(ow), detail::activation_config(bytes))
@@ -1327,49 +1336,41 @@ namespace ktt::bridge {
                 );
             });
             std::vector<HandlePtr> parts;
-            for (int64_t r0 = 0; r0 < total; r0 += chunk) {
+            int64_t r0 = 0;
+            for (; r0 < total; r0 += chunk) {
                 const int64_t count = std::min(chunk, total - r0);
-                const auto cols = detail::timed_op(x->dtype, {count, k}, [=] {
-                    return ktt_conv::to_columns(rows->tensor, cg, u32(r0), u32(count));
+                // Earlier chunk outputs may now occupy L1. Check on the worker at
+                // launch so a partial columns route can fall back to the full conv.
+                HandlePtr cols;
+                detail::run_sync([&] {
+                    if (ktt_conv::columns_fit(cg)) {
+                        cols = detail::timed_op(x->dtype, {count, k}, [&] {
+                            return ktt_conv::to_columns(
+                                rows->tensor, cg, u32(r0), u32(count)
+                            );
+                        });
+                    }
                 });
+                if (!cols) {
+                    break;
+                }
                 parts.push_back(mm(cols, matrix, false, false));
             }
-            const ktt_conv::OutRows layout{
-                u32(n), u32(o), u32(oh), u32(ow), u32(ow), u32(oh)
-            };
-            return detail::timed_op(x->dtype, shape, [=] {
-                std::vector<ttnn::Tensor> outs;
-                for (const auto& p : parts) {
-                    outs.push_back(p->tensor);
-                }
-                const auto out = outs.size() == 1 ? outs[0] : ttnn::concat(outs, 0);
-                return ktt_conv::to_nchw(out, layout, detail::activation_config(bytes));
-            });
-        }
-        if (!nhwc_out && own_conv_enabled() && groups == 1 && stride[0] == 1 &&
-            stride[1] == 1 && c % 32 == 0 && ktt_conv::columns_per_core(g)) {
-            const int64_t ph = padding[0], pw = padding[1];
-            const int64_t epoch = write_epoch();
-            const int64_t writes = w->writes.load();
-            const bool in_capture = capturing();
-            const bool written = in_capture && written_in_pass(w);
-            const auto xn = to_nchw(x);
-            return detail::timed_op(x->dtype, shape, [=] {
-                return own_conv(
-                    xn,
-                    w,
-                    g,
-                    ph,
-                    pw,
-                    ow,
-                    config,
-                    bytes,
-                    epoch,
-                    writes,
-                    in_capture,
-                    written
-                );
-            });
+            if (r0 >= total) {
+                const ktt_conv::OutRows layout{
+                    u32(n), u32(o), u32(oh), u32(ow), u32(ow), u32(oh)
+                };
+                return detail::timed_op(x->dtype, shape, [=] {
+                    std::vector<ttnn::Tensor> outs;
+                    for (const auto& p : parts) {
+                        outs.push_back(p->tensor);
+                    }
+                    const auto out = outs.size() == 1 ? outs[0] : ttnn::concat(outs, 0);
+                    return ktt_conv::to_nchw(
+                        out, layout, detail::activation_config(bytes)
+                    );
+                });
+            }
         }
         const TtnnConv tc{
             x->shape,
@@ -1390,6 +1391,12 @@ namespace ktt::bridge {
         const auto run_conv = [=] {
             return ttnn_conv_rows(xs->tensor, nhwc_in, w, tc, epoch, in_capture);
         };
+        const bool own =
+            (!nhwc_out && own_conv_enabled() && groups == 1 && stride[0] == 1 &&
+             stride[1] == 1 && c % 32 == 0);
+        const auto own_input = own && nhwc_in ? to_nchw(x) : xs;
+        const int64_t writes = w->writes.load();
+        const bool written = own && in_capture && written_in_pass(w);
         if (nhwc_out) {
             // TT-NN's [1, 1, N OH OW, O] as stored, tile padding canonical and zero.
             const std::vector<int64_t> rows{1, 1, n * oh * ow, o};
@@ -1404,6 +1411,24 @@ namespace ktt::bridge {
             );
         }
         return detail::timed_op(x->dtype, shape, [=] {
+            if (own && ktt_conv::columns_per_core(g)) {
+                if (auto out = own_conv(
+                        own_input,
+                        w,
+                        g,
+                        padding[0],
+                        padding[1],
+                        ow,
+                        config,
+                        bytes,
+                        epoch,
+                        writes,
+                        in_capture,
+                        written
+                    )) {
+                    return *out;
+                }
+            }
             // [1, 1, N OH OW, O] -> [N, OH, OW, O] -> [N, O, OH, OW], tiled (a
             // row-major detour measured slower cold).
             auto rows = ttnn::reshape(

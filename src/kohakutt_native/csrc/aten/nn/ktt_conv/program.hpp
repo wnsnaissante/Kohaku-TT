@@ -27,7 +27,7 @@ namespace ktt::bridge::ktt_conv {
     // (rows ordered tap-major, then channel).
     // Returns TILE [N OH Wp, O] bf16: every padded-width column (the last Wp - OW are
     // not output pixels).
-    ttnn::Tensor run(
+    std::optional<ttnn::Tensor> run(
         const ttnn::Tensor& x_rows,
         const ttnn::Tensor& w,
         const Geometry& g,

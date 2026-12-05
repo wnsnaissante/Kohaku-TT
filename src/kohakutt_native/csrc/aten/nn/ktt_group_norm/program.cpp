@@ -231,7 +231,7 @@ namespace ktt::bridge::ktt_group_norm {
         return {s1, s2};
     }
 
-    Stats stats(
+    std::optional<Stats> stats(
         const ttnn::Tensor& s1,
         const ttnn::Tensor& s2,
         const ttnn::Tensor* weight,
@@ -243,6 +243,18 @@ namespace ktt::bridge::ktt_group_norm {
     ) {
         const auto& s = s1.logical_shape();
         const uint32_t n = s[0], c = s[1];
+        // CBs 0..4 take 32 KiB; CB 5 gathers 16 bytes per (image, group).
+        const uint64_t units64 = uint64_t{n} * groups;
+        const uint64_t budget = program::cb_budget();
+        if (units64 > budget / 16) {
+            return std::nullopt;
+        }
+        const uint64_t aligned = std::max<uint64_t>(64, (units64 * 16 + 63) / 64 * 64);
+        if (32768 + aligned > budget) {
+            return std::nullopt;
+        }
+        const uint32_t units = units64;
+        const uint32_t parts_bytes = aligned;
         Stats r{
             scalar_planes(n, c),
             scalar_planes(n, c),
@@ -279,10 +291,6 @@ namespace ktt::bridge::ktt_group_norm {
         // (image, group) units dealt over the grid; each unit's mean / rstd collected
         // on core 0 (16 B a unit), which writes the [N, G] tiles.
         const auto grid = detail::device()->compute_with_storage_grid_size();
-        const uint32_t units = n * groups;
-        const uint32_t parts_bytes = std::max<uint32_t>(
-            64, (units * 16 + 63) / 64 * 64
-        );
         const uint32_t cores =
             (parts_bytes > 65536
                  ? 1

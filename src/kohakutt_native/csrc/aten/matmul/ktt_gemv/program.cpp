@@ -124,7 +124,7 @@ namespace ktt::bridge::ktt_gemv {
         const auto w_format = format_of(w.dtype());
         const uint32_t w_tile = tt::tile_size(w_format);
         const auto& mesh = detail::device();
-        const auto grid = mesh->compute_with_storage_grid_size();
+        const auto grid = program::multicast_grid();
         const uint32_t gx = grid.x, gy = grid.y;
 
         auto out = ttnn::empty(

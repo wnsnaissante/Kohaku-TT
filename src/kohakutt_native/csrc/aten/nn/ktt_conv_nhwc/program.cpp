@@ -19,6 +19,7 @@
 #include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 
+#include "core/device/device.hpp"
 #include "core/device/handle.hpp"
 #include "core/device/program.hpp"
 #include "ttnn/operations/creation/creation.hpp"
@@ -34,10 +35,9 @@ namespace ktt::bridge::ktt_conv_nhwc {
         constexpr uint32_t kSlots = 4;           // W' and planes ring slots
         // Output tiles per pixel block the planner tries.
         constexpr uint32_t kMaxBlockM = 64;
-        // Grid cost model (cycles at kClock): per tile product, per built A tile, DRAM
-        // bytes.
-        constexpr double kClock = 1.35e9;
-        constexpr double kProduct = 32, kBuild = 110, kDram = 400e9;
+        // Cycles per tile product and per built A tile. Sustainable DRAM read
+        // bandwidth uses the original Blackhole model's 400/512 fraction of peak.
+        constexpr double kProduct = 32, kBuild = 110, kDramEfficiency = 400.0 / 512.0;
         // Column-top reader's W' send per W' tile, and one built A tile per RISC
         // (cycles): they size the top reader's share of its A0 builds (k0).
         constexpr uint32_t kSendPerTile = 72, kBuildRisc = 206;
@@ -228,6 +228,11 @@ namespace ktt::bridge::ktt_conv_nhwc {
         // grid's modeled cost (max of FPU, A builds and DRAM bytes per core); ties in
         // enumeration order (go, then bm_b ascending).
         std::vector<Candidate> candidates(const Geometry& g, const Grid& grid) {
+            const auto& profile = detail::device_profile();
+            const double cycles_per_byte =
+                (profile.dram_bw_bps > 0
+                     ? profile.clock_hz / (profile.dram_bw_bps * kDramEfficiency)
+                     : 0);
             const uint32_t ct = cdiv(g.c, 32), nt = cdiv(g.o, 32),
                            mt = cdiv(g.n * g.h * g.w, 32);
             const uint32_t taps = g.k * g.k, p = (g.k - 1) / 2;
@@ -261,7 +266,7 @@ namespace ktt::bridge::ktt_conv_nhwc {
                         const double reads = cols * pl->rows * steps *
                                 (bm_b * 32.0 + halo) * 64 +
                             cols * steps * taps * bn * 2048.0;
-                        const double cost = std::max({fpu, dm, reads / kDram * kClock});
+                        const double cost = std::max({fpu, dm, reads * cycles_per_byte});
                         out.push_back(
                             {go,
                              bm_b,
@@ -476,7 +481,7 @@ namespace ktt::bridge::ktt_conv_nhwc {
         }
 
         Grid grid_of() {
-            const auto size = detail::device()->compute_with_storage_grid_size();
+            const auto size = program::multicast_grid();
             return Grid{
                 static_cast<uint32_t>(size.x),
                 static_cast<uint32_t>(size.y),
@@ -525,6 +530,7 @@ namespace ktt::bridge::ktt_conv_nhwc {
 
             const uint32_t blocks = static_cast<uint32_t>(pl.blocks.size());
             KernelDescriptor::RuntimeArgs rd, wr, fd, cp;
+            const auto dram_banks = detail::device_profile().dram_banks;
             for (size_t c = 0; c < l.cores.size(); ++c) {
                 const auto& core = l.cores[c];
                 const uint32_t tab_page0 = static_cast<uint32_t>(c) * pl.npb * 2;
@@ -539,7 +545,7 @@ namespace ktt::bridge::ktt_conv_nhwc {
                 const auto snd = phys(core.x, 0);
                 const auto [b, j] = pl.col[core.x];
                 const auto [x0, fx] = pl.blocks[b];
-                const uint32_t rot = (static_cast<uint32_t>(b) * 8 / blocks) % pl.ct;
+                const uint32_t rot = (b * dram_banks / blocks) % pl.ct;
                 bool lead = true;
                 auto ld = phys(core.x, core.y);
                 if (fx >= 0) {

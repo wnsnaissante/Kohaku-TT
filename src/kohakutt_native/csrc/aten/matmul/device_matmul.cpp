@@ -105,13 +105,6 @@ namespace ktt::bridge {
             );
         }
 
-        // L1 bytes per core of Kohaku-TT's matmul for x @ w (bf16 w).
-        int64_t own_l1(const HandlePtr& x, const HandlePtr& w, bool w_nk) {
-            const auto kt = static_cast<uint32_t>((x->shape.back() + 31) / 32);
-            const int64_t n = w_nk ? w->shape[0] : w->shape[1];
-            return ktt_matmul::l1_bytes(kt, static_cast<uint32_t>((n + 31) / 32), 2048);
-        }
-
         bool tiled(const HandlePtr& h) {
             return h->tensor.layout() == tt::tt_metal::Layout::TILE;
         }
@@ -145,7 +138,6 @@ namespace ktt::bridge {
             const auto kt = static_cast<uint32_t>((x->shape.back() + 31) / 32);
             const int64_t n = w_nk ? w->shape[0] : w->shape[1];
             const auto nt = static_cast<uint32_t>((n + 31) / 32);
-            const uint32_t w_tile = w->dtype == DType::BFloat8B ? 1088 : 2048;
             // K, N up to 32 tiles, and own_faster (or the KTT_OWN_MATMUL_MIN_ROWS
             // rows).
             int64_t m = 1;
@@ -154,8 +146,7 @@ namespace ktt::bridge {
             }
             return (
                 kt <= 32 && nt <= 32 &&
-                (own_min_rows() > 0 ? m >= own_min_rows() : own_faster(m, n)) &&
-                ktt_matmul::columns_per_core(kt, nt, w_tile).has_value()
+                (own_min_rows() > 0 ? m >= own_min_rows() : own_faster(m, n))
             );
         }
 
@@ -495,8 +486,12 @@ namespace ktt::bridge {
                     return *out;
                 }
             }
-            if (own && tiled(a) && tiled(b) && own_l1(a, b, transpose_b) <= budget) {
-                return ktt_matmul::run(a->tensor, b->tensor, transpose_b, mc, config);
+            if (own && tiled(a) && tiled(b)) {
+                if (auto out = ktt_matmul::run(
+                        a->tensor, b->tensor, transpose_b, mc, config, budget
+                    )) {
+                    return *out;
+                }
             }
             const ttnn::Tensor x = zero_k_padding(a->tensor, k);
             const ttnn::Tensor y = zero_k_padding(b->tensor, k);
@@ -574,9 +569,14 @@ namespace ktt::bridge {
                     return with_bias(*out);
                 }
             }
-            if (own && tiled(x) && tiled(weight) && own_l1(x, weight, !kn) <= budget) {
-                auto out = ktt_matmul::run(x->tensor, weight->tensor, !kn, mc, config);
-                return bias ? ttnn::add(out, bias->tensor, std::nullopt, mc) : out;
+            if (own && tiled(x) && tiled(weight)) {
+                if (auto out = ktt_matmul::run(
+                        x->tensor, weight->tensor, !kn, mc, config, budget
+                    )) {
+                    return (
+                        bias ? ttnn::add(*out, bias->tensor, std::nullopt, mc) : *out
+                    );
+                }
             }
             const ttnn::Tensor xs = zero_k_padding(x->tensor, k);
             const ttnn::Tensor ws = zero_k_padding(weight->tensor, k);
