@@ -7,6 +7,8 @@ loops and tools move to the card with `.to(dev)` and keep running op by op. It i
 people who want to run and train ordinary PyTorch code on a Blackhole card, and for
 kernel authors who want their own Metalium programs as torch ops.
 
+Kohaku-TT also runs on a single Tenstorrent Wormhole n150s.
+
 **Status: early development.** Eager execution, training and `torch.compile` run end to
 end on real models (ViT, Qwen2.5 training, the MOSS-Image text-to-image pipeline).
 
@@ -94,6 +96,27 @@ Every model tried, with errors, first-call times and the problems found:
 [measured](docs/reference/measured.md).
 The full feature list: [features](docs/features.md).
 
+### Wormhole n150s
+
+One Wormhole n150s (n150 L), 8 x 8 grid (64 cores), 1.0 GHz, 12 GiB GDDR6 at
+288 GB/s, tt-metal v0.81.1.
+
+| Operation | Time | Throughput |
+|---|---|---|
+| Matmul, 4096 x 4096, bf16 HiFi2 | 2.55 ms | 53.8 TFLOPS |
+| Matmul, 4096 x 4096, bf16 HiFi4 | 2.48 ms | 55.4 TFLOPS |
+| Matmul, 8192 x 8192, bf16 HiFi4 | 21.01 ms | 52.3 TFLOPS (79.9% of 65.5 TFLOPS peak) |
+| Streaming add, fp32 | | 205.1 GB/s (71.2% of 288 GB/s) |
+| Streaming add, bf16 | | 189.8 GB/s |
+| Custom FlashAttention, 1 x 16 x 4096 x 64, causal bf16 | 2.24 ms | 15.3 TFLOPS |
+| Custom Conv2d NHWC 3 x 3, 1 x 512 x 64 x 64, bf16 | 2.26 ms | 8.55 TFLOPS |
+| Custom LayerNorm, 1024 x 4096, bf16 | 0.30 ms | 56.5 GB/s |
+| Custom Softmax, 1024 x 4096, bf16 | 0.36 ms | 47.0 GB/s |
+| Custom GEMV + bias, 1 x 4096 @ 4096 x 4096, bf16 | 0.24 ms | 139.8 GB/s |
+
+On Wormhole, `KTT_FETCH_Q_BATCH` defaults to `0`. Set `KTT_FETCH_Q_BATCH=8` to
+opt in to eager launch batching.
+
 ## Install
 
 A Blackhole card with its kernel driver and firmware. From PyPI (Linux x86-64, glibc
@@ -107,6 +130,8 @@ ktt doctor                    # read-only report of the host and every card
 ```
 
 No tt-metal checkout is needed for the wheel. Building from a clone: [install](docs/install.md).
+
+For Wormhole, use one n150s with its kernel driver and firmware.
 
 ## Usage
 
@@ -394,6 +419,8 @@ Hand-written Metalium kernels from Python (`kohakutt.kernels`) and the full API:
 
 ## Limitations
 
+- Wormhole n150s validation covers one card only. The 1 x 2 mesh is validated on
+  Blackhole P150A.
 - One device or mesh per process; the mesh is built and tested as 1 x 2. An op without
   a placed form gathers its input to both chips.
 - On the mesh, a bf16 partial sum is rounded on each chip before the chips' sums are
