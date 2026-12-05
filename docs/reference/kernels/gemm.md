@@ -35,6 +35,13 @@ weight's sizes, from the sweep under Performance: `ktt_gemm` when the weight is 
 - N > K, or
 - N = K >= 4096 and 1024 <= M <= 4096.
 
+On an 8 x 8 Wormhole grid, `auto` prefers TT-NN's `minimal_matmul` for bf16
+`[K, N]` weights when K >= 4096 is a multiple of 256 and both M and N are
+multiples of 2048. Each core then has whole 8 x 8 output blocks with eight K
+tiles per step at the n150s default L1 budget. At the 4096 cube the custom
+planner's single 16 x 16 output block leaves room for one K tile per step.
+This preference applies when `minimal_matmul` is enabled.
+
 Block-float weights take TT-NN's matmul under `auto` (not swept). A call outside the
 coverage, or one whose smallest plan does not fit the free L1 span, takes TT-NN's matmul
 under every setting.

@@ -9,6 +9,7 @@
 #include "aten/matmul/ktt_gemm/program.hpp"
 #include "aten/matmul/ktt_gemv/program.hpp"
 #include "aten/matmul/ktt_matmul/program.hpp"
+#include "core/device/device.hpp"
 #include "core/device/handle.hpp"
 #include "core/device/numerics.hpp"
 #include "core/device/program.hpp"
@@ -87,21 +88,31 @@ namespace ktt::bridge {
             return program::own_kernels_enabled() ? mode : GemmMode::Off;
         }
 
-        // ktt_gemm is level with or faster than the TT-NN route (bf16 weights, p150a,
-        // gemm.md): up to 256 rows, N > K, or N = K >= 4096 at 1024 to 4096 rows.
-        bool gemm_faster(int64_t m, int64_t k, int64_t n, DType w) {
-            return (
-                w == DType::BFloat16 &&
-                (m <= 256 || n > k || (n == k && k >= 4096 && m >= 1024 && m <= 4096))
-            );
+        bool gemm_faster(int64_t m, int64_t k, int64_t n, DType w, bool kn) {
+            if (w != DType::BFloat16) {
+                return false;
+            }
+            // On the 8x8 n150s the custom 4096 cube fits only one K tile behind
+            // its 16x16 fp32 partials. Prefer minimal_matmul for long [K,N]
+            // GEMMs that tile its 8x8x8 blocks evenly across the whole grid.
+            constexpr int64_t block = 8 * 32;
+            if (kn && k >= 4096 && k % block == 0 && m % (8 * block) == 0 &&
+                n % (8 * block) == 0 && minimal_matmuls()) {
+                const auto& p = detail::device_profile();
+                if (p.arch == tt::ARCH::WORMHOLE_B0 && p.grid_x == 8 && p.grid_y == 8) {
+                    return false;
+                }
+            }
+            // The p150a sweep (gemm.md).
+            return m <= 256 || n > k || (n == k && k >= 4096 && m >= 1024 && m <= 4096);
         }
 
         // The block matmul for an [m, k] @ [k, n] call with weight dtype w.
-        bool gemm_route(int64_t m, int64_t k, int64_t n, DType w) {
+        bool gemm_route(int64_t m, int64_t k, int64_t n, DType w, bool kn) {
             const GemmMode mode = gemm_mode();
             return (
                 mode == GemmMode::On ||
-                (mode == GemmMode::Auto && gemm_faster(m, k, n, w))
+                (mode == GemmMode::Auto && gemm_faster(m, k, n, w, kn))
             );
         }
 
@@ -459,7 +470,7 @@ namespace ktt::bridge {
              b->shape.size() == 2 && own_fits(a, b, transpose_b));
         const bool block =
             (plain && dtype == DType::BFloat16 &&
-             gemm_route(m, k, shape.back(), b->dtype));
+             gemm_route(m, k, shape.back(), b->dtype, !transpose_b));
         const bool gemv = plain && dtype == DType::BFloat16 && b->shape.size() == 2 &&
             gemv_enabled();
         return detail::timed_op(dtype, shape, [=] {
@@ -533,7 +544,7 @@ namespace ktt::bridge {
         const auto config = matmul_config(k, false);
         const bool own = dtype == DType::BFloat16 && own_fits(x, weight, !kn);
         const bool block = dtype == DType::BFloat16 &&
-            gemm_route(m, k, shape.back(), weight->dtype);
+            gemm_route(m, k, shape.back(), weight->dtype, kn);
         const bool gemv = dtype == DType::BFloat16 && weight->shape.size() == 2 &&
             gemv_enabled();
         return detail::timed_op(dtype, shape, [=] {

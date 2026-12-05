@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 import kohakutt
+from kohakutt.device.info import device_profile
 
 
 def _rel(y, ref):
@@ -98,6 +99,22 @@ def test_route_by_size(native, m, k, n, own, layout):
     # Own programs launched: ktt_gemm's one, none on the TT-NN route.
     assert (kohakutt.counters()["programs"] > before) == _expect_gemm(own)
     assert _rel(y.cpu(), ref) < 4 * cpu
+
+
+def test_4096_cube_route(native):
+    profile = device_profile()
+    prefer_minimal = (
+        (profile.arch, profile.grid_x, profile.grid_y) == ("wormhole_b0", 8, 8)
+        and os.environ.get("KTT_MINIMAL_MATMUL") != "0"
+    )
+    x = torch.ones((4096, 4096), dtype=torch.bfloat16).to("tt")
+    torch.tt.synchronize()
+    before = kohakutt.counters()["programs"]
+    y = x @ x
+    torch.tt.synchronize()
+    used_gemm = kohakutt.counters()["programs"] > before
+    assert used_gemm == _expect_gemm(not prefer_minimal)
+    assert (y.cpu() == 4096).all()
 
 
 def test_repeat_calls_are_bit_identical(native):
