@@ -4,11 +4,18 @@ the Python line; Hugging Face's host-side mask check is skipped in a capture."""
 import pytest
 import torch
 import torch.nn.functional as F
-from transformers import Qwen2ForCausalLM
 
 import kohakutt
-from kohakutt.bench.models.census import hf_config
 from kohakutt.torch_backend.capture_errors import CaptureHostTransfer
+
+try:
+    from transformers import Qwen2ForCausalLM
+
+    from kohakutt.bench.models.census import hf_config
+except ModuleNotFoundError as error:
+    if error.name != "transformers":
+        raise
+    Qwen2ForCausalLM = None
 
 
 def _x():
@@ -124,6 +131,7 @@ def test_conv1d_training_captured_matches_eager(native):
 
 
 @pytest.mark.hw
+@pytest.mark.skipif(Qwen2ForCausalLM is None, reason="needs transformers")
 def test_hf_forward_without_cache_captures(native):
     torch.manual_seed(0)
     model = Qwen2ForCausalLM(hf_config("qwen")).bfloat16().eval().to("tt")

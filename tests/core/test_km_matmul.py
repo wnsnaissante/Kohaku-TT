@@ -26,10 +26,10 @@ SWEEP = [
 ]
 
 
-def _plan(a_shape, n, w_nk, program=None):
+def _plan(a_shape, n, w_nk, program=None, machine=MACHINE):
     w_shape = (n, a_shape[-1]) if w_nk else (a_shape[-1], n)
     return example("matmul_km").plan(
-        a_shape, w_shape, w_nk, MACHINE.cores, program=program
+        a_shape, w_shape, w_nk, machine.cores, program=program
     )
 
 
@@ -89,16 +89,21 @@ def test_plan():
     assert tight["nt"] == 2 and program.sizes(tight) == {"a_pages": 32, "w_pages": 64}
 
 
-def test_a_sweep_builds_per_class_not_per_shape():
-    program = matmul()
+@pytest.mark.parametrize("machine", [km.P150A, km.N150S_WORKER, km.N150S_ETH])
+def test_a_sweep_builds_per_class_not_per_shape(machine):
+    program = example("matmul_km").traced(machine.cols, machine.rows)
     builds, exact = set(), set()
     for a_shape, n, w_nk in SWEEP:
-        values = _plan(a_shape, n, w_nk, program)
+        values = _plan(a_shape, n, w_nk, program, machine)
         cores, sizes = program.core_count(values), program.sizes(values)
         assert values["groups"] * values["per_group"] <= cores
+        assert cores <= machine.cores
+        assert program.footprint(sizes) <= machine.l1_budget
         assert sizes["a_pages"] >= values["kc"]
         assert sizes["w_pages"] >= values["kt"] * values["nt"]
         builds.add((cores, *sizes.values()))
         exact.add((cores, values["kc"], values["kt"] * values["nt"]))
         program.value_list(values, cores)
-    assert (len(SWEEP), len(exact), len(builds)) == (11, 8, 8)
+    assert 0 < len(builds) <= len(exact) < len(SWEEP)
+    if machine == km.P150A:
+        assert (len(SWEEP), len(exact), len(builds)) == (11, 8, 8)

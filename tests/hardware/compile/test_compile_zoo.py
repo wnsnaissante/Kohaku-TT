@@ -2,8 +2,9 @@
 
 import pytest
 
-from kohakutt.bench.models import model_zoo
 from kohakutt.torch_backend import compiler as tt_compile
+
+model_zoo = pytest.importorskip("kohakutt.bench.models.model_zoo")
 
 
 @pytest.mark.hw

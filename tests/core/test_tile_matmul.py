@@ -1,10 +1,15 @@
 """Matmul kernels of the tile level without a card: the accumulator form, its
 lowering to a verified metal-level program and its plan report."""
 
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 import kohakutt.dsl as kd
 import kohakutt.dsl.metal as km
+import kohakutt.dsl.metal.machine as machines
+from kohakutt.device.info import DeviceProfile
 from kohakutt.dsl.metal.body import SfpuCall, walk
 
 
@@ -87,17 +92,53 @@ def test_a_shared_weight_reads_less_than_column_groups():
     assert shared.read < plain.read
 
 
-def test_two_shared_operands_use_a_row_lane_and_a_column_lane():
+@pytest.mark.parametrize(
+    "machine,block",
+    [(km.P150A, (7, 9)), (km.N150S_WORKER, (8, 12)), (km.N150S_ETH, (8, 12))],
+)
+def test_two_shared_operands_use_a_row_lane_and_a_column_lane(machine, block):
     k = _linear(lambda acc, b: kd.silu(acc + b), nt=2, share="col", share_a="row")
     args = (kd.like((1, 2048, 768)), kd.like((768, 3072)), kd.like((3072,)))
-    machine = km.Machine(11, 10)
     program = k.program(*args, machine=machine)
     km.verify(program)
     assert sorted(lane.name for lane in program.lanes) == ["a", "w"]
     plan = k.plan(*args, machine=machine)
-    assert (plan.runtime["pr"], plan.runtime["pc"]) == (7, 9)
+    assert (plan.runtime["pr"], plan.runtime["pc"]) == block
+    assert plan.cores == machine.cores
+    assert plan.l1 <= machine.l1_budget
+    dram = machine.dram_bw_bps
+    assert (
+        plan.bounds()[f"DRAM ({dram / 1e9:g} GB/s)"]
+        == (plan.read + plan.written) / dram
+    )
+    assert plan.bounds()["matrix unit (HiFi2)"] == (
+        plan.flops / (plan.cores * 2048 * machine.clock_hz)
+    )
     assert "a and w shared" in plan.report()
     assert plan.read < _linear(nt=2, share="col").plan(*args, machine=machine).read
+
+
+def test_live_tile_plan_uses_device_profile_and_unclamped_budget(monkeypatch):
+    profile = DeviceProfile("wormhole_b0", 8, 9, 6, 1499136, 12 << 30, 1e9, 288e9)
+    live_budget = km.L1_BUDGET + 8192
+    monkeypatch.setattr(machines, "device_profile", lambda device: profile)
+    monkeypatch.setattr(torch.ops.ktt, "cb_budget", lambda: live_budget, raising=False)
+
+    @kd.kernel
+    def live_copy(x: kd.Tensor, out: kd.Out):
+        for t in kd.grid(kd.num_tiles(x)):
+            kd.store(out.tiles[t], kd.load(x.tiles[t]))
+
+    arg = SimpleNamespace(
+        shape=(1024, 1024), dtype=torch.bfloat16, device=SimpleNamespace(type="tt")
+    )
+    plan = live_copy.plan(arg)
+    assert plan.program.machine == km.Machine(8, 9, live_budget, 1e9, 288e9)
+    assert plan.l1_free == live_budget
+    assert (
+        plan.bounds()["DRAM (288 GB/s)"]
+        == (plan.bytes_read + plan.bytes_written) / 288e9
+    )
 
 
 @pytest.mark.parametrize(

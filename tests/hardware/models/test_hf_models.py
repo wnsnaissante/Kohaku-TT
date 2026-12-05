@@ -2,7 +2,7 @@
 
 import pytest
 
-from kohakutt.bench.models.hf_check import check
+check = pytest.importorskip("kohakutt.bench.models.hf_check").check
 
 
 @pytest.mark.hw

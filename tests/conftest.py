@@ -1,7 +1,5 @@
-"""Test setup: `hw` and `dual` tests run only with KTT_HW=1 on the P150A host;
-tests/hardware is not collected where ttnn is not installed."""
+"""Collect the hardware suite when KTT_HW=1."""
 
-import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -10,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-collect_ignore_glob = [] if importlib.util.find_spec("ttnn") else ["hardware/*"]
+collect_ignore_glob = [] if os.environ.get("KTT_HW") == "1" else ["hardware/*"]
 
 
 def pytest_collection_modifyitems(config, items):

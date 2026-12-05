@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-LIBRARY = Path(__file__).parents[2] / "src/kohakutt_native/_ktt_native.so"
+import kohakutt
 
 # The chip single-device tests open (KTT_TEST_CHIP, default 0).
 CHIP = int(os.environ.get("KTT_TEST_CHIP", "0"))
@@ -107,6 +107,14 @@ kohakutt.close()
 _EXIT_RUN = {}
 
 
+def _both_cards_visible():
+    visible = os.environ.get("TT_VISIBLE_DEVICES")
+    if visible is not None:
+        return len(visible.split(",")) >= 2
+    devices = Path("/sys/class/tenstorrent")
+    return not devices.is_dir() or len(list(devices.glob("tenstorrent!*"))) >= 2
+
+
 def _run_signalled(signum, chips, timeout=100):
     """Starts SIGNAL_SCRIPT on `chips`, sends `signum` to that process once it prints
     "ready" and returns its CompletedProcess (code 124 when it outlived `timeout`)."""
@@ -148,11 +156,20 @@ def pytest_collection_modifyitems(config, items):
     process holds the chip lock from its first open on): EXIT_SCRIPT when test_exit is
     selected, each MESH_EXIT_SCRIPT ending and a reopen when test_mesh_exit is, up to
     the first reopen that fails (the cards need a board reset from then on)."""
-    if not LIBRARY.exists() or os.environ.get("KTT_HW") != "1":
+    if (
+        config.option.collectonly
+        or not kohakutt.AVAILABLE
+        or os.environ.get("KTT_HW") != "1"
+    ):
         return
+    both_cards = _both_cards_visible()
+    if not both_cards:
+        skip = pytest.mark.skip(reason="needs two visible Tenstorrent cards")
+        for item in items:
+            if "dual" in item.keywords:
+                item.add_marker(skip)
     if any("test_exit" in item.nodeid for item in items):
         _EXIT_RUN["run"] = _run(EXIT_SCRIPT)
-    both_cards = len(os.environ.get("TT_VISIBLE_DEVICES", "0,1").split(",")) >= 2
     if both_cards and any("test_mesh_exit" in item.nodeid for item in items):
         _EXIT_RUN["mesh"] = {}
         for how in ("exit", "sys.exit", "raise"):
@@ -234,10 +251,8 @@ def bad_state_runs():
 @pytest.fixture(scope="module")
 def native_module():
     """The kohakutt module, device not opened; skips without a native build."""
-    if not LIBRARY.exists():
+    if not kohakutt.AVAILABLE:
         pytest.skip("native build missing")
-    import kohakutt
-
     return kohakutt
 
 

@@ -13,6 +13,7 @@ import pytest
 import torch
 
 import kohakutt.dsl.metal as km
+from kohakutt.device.info import device_profile, panels
 
 # The backend's block matmul (read at the process's first matmul).
 os.environ["KTT_GEMM"] = "1"
@@ -49,30 +50,33 @@ def _operands(a_shape, n, w_nk, seed):
 
 
 @pytest.mark.hw
-def test_gemm_equals_the_backends_block_matmul(native, capfd):
-    module, dev = _example(), native.device(0)
-    cols, rows = native.compute_grid()
+def test_gemm_equals_the_backends_block_matmul(native, capfd, monkeypatch):
+    module, dev = _example(), torch.device("tt")
+    profile = device_profile(dev)
+    cols, rows = profile.grid_x, profile.grid_y
     launcher = km.Launcher(module.traced(cols, rows))
+    monkeypatch.setenv("KTT_GEMM_TRACE", "1")
     passes = set()
     for seed, (a_shape, n, w_nk) in enumerate(SWEEP):
         a, w = (t.to(dev) for t in _operands(a_shape, n, w_nk, seed))
         mt = math.prod(a_shape[:-2]) * math.ceil(a_shape[-2] / 32)
         kt, nt = a_shape[-1] // 32, math.ceil(n / 32)
-        values = module.plan(mt, kt, nt, cols, rows, one_d=True)
+        values = module.plan(mt, kt, nt, cols, rows, module.budget(), one_d=True)
         assert values is not None, a_shape
+        assert (values["cols"], values["rows"]) == (cols, rows)
         for key in ("one_d", "cols", "rows"):
             del values[key]
         passes.add(min(values["nk"], 3))
         forced = [values[k] for k in ("bm", "bn", "nbh", "nbw", "kb", "sh", "sw")]
-        os.environ["KTT_GEMM_PLAN"] = ",".join(map(str, [1, *forced]))
-        os.environ["KTT_GEMM_TRACE"] = "1"
-        try:
+        with monkeypatch.context() as env:
+            env.setenv("KTT_GEMM_PLAN", ",".join(map(str, [1, *forced])))
             want = torch.nn.functional.linear(a, w) if w_nk else a @ w
             native.synchronize()
-        finally:
-            del os.environ["KTT_GEMM_PLAN"], os.environ["KTT_GEMM_TRACE"]
         trace = capfd.readouterr().err
-        assert "ktt_gemm forced: 1d" in trace, (a_shape, trace[-300:])
+        assert f"ktt_gemm forced: 1d grid {rows}x{cols} " in trace, (
+            a_shape,
+            trace[-300:],
+        )
         (got,) = launcher.run(
             {"a": a, "w": w},
             {"out": ([*a_shape[:-1], n], torch.bfloat16)},
@@ -93,19 +97,33 @@ SWEEP_2D = [
 
 
 @pytest.mark.hw
-def test_gemm_op_equals_the_backends_default_route(native, capfd):
-    module, dev = _example(), native.device(0)
-    os.environ["KTT_GEMM_TRACE"] = "1"
-    try:
-        for seed, (a_shape, n, w_nk) in enumerate(SWEEP_2D):
-            a, w = (t.to(dev) for t in _operands(a_shape, n, w_nk, seed))
-            values = module.values_for(a, w, w_nk)
-            assert values is not None and not values["one_d"], a_shape
-            want = torch.nn.functional.linear(a, w) if w_nk else a @ w
+def test_gemm_op_equals_the_backends_default_route(native, capfd, monkeypatch):
+    module, dev = _example(), torch.device("tt")
+    profile = device_profile(dev)
+    assert module.panels_for(profile.grid_x) == panels(dev)
+    monkeypatch.delenv("KTT_GEMM_PLAN", raising=False)
+    monkeypatch.setenv("KTT_GEMM_TRACE", "1")
+    for seed, (a_shape, n, w_nk) in enumerate(SWEEP_2D):
+        a, w = (t.to(dev) for t in _operands(a_shape, n, w_nk, seed))
+        values = module.values_for(a, w, w_nk)
+        assert values is not None and not values["one_d"], a_shape
+        cols, rows = values["cols"], values["rows"]
+        assert 1 <= cols <= profile.grid_x and 1 <= rows <= profile.grid_y
+        before = native.counters()["programs"]
+        want = torch.nn.functional.linear(a, w) if w_nk else a @ w
+        native.synchronize()
+        assert native.counters()["programs"] == before + 1
+        # Force the example's plan to check the native layout even on a warm cache.
+        forced = [values[k] for k in ("bm", "bn", "nbh", "nbw", "kb", "sh", "sw")]
+        with monkeypatch.context() as env:
+            env.setenv("KTT_GEMM_PLAN", ",".join(map(str, [0, *forced])))
+            same_plan = torch.nn.functional.linear(a, w) if w_nk else a @ w
             native.synchronize()
-            trace = capfd.readouterr().err
-            assert ": 2d grid" in trace, (a_shape, trace[-300:])
-            got = module.gemm.op(a, w, w_nk)
-            assert torch.equal(got.cpu(), want.cpu()), (a_shape, n, w_nk, values)
-    finally:
-        del os.environ["KTT_GEMM_TRACE"]
+        trace = capfd.readouterr().err
+        assert f"ktt_gemm forced: 2d grid {rows}x{cols} " in trace, (
+            a_shape,
+            trace[-300:],
+        )
+        got = module.gemm.op(a, w, w_nk).cpu()
+        assert torch.equal(got, same_plan.cpu()), (a_shape, n, w_nk, values)
+        assert torch.equal(got, want.cpu()), (a_shape, n, w_nk, values)

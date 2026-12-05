@@ -5,11 +5,14 @@ feeds tokens back on the device: no upload per token, one download per read_ever
 import pytest
 import torch
 import torch._dynamo
-from transformers import Qwen2ForCausalLM, StaticCache
 
 import kohakutt
-from kohakutt.bench.models.census import hf_config
 from kohakutt.torch_backend import compiler as tt_compile
+
+transformers = pytest.importorskip("transformers")
+Qwen2ForCausalLM = transformers.Qwen2ForCausalLM
+StaticCache = transformers.StaticCache
+hf_config = pytest.importorskip("kohakutt.bench.models.census").hf_config
 
 
 @pytest.mark.hw

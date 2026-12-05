@@ -7,10 +7,17 @@ import os
 import pytest
 import torch
 
+from kohakutt.device.info import device_profile
+
 CHIP = int(os.environ.get("KTT_TEST_CHIP", "0"))
 
-# 64 GiB of bf16: more DRAM than a P150A has, also when sharded over two chips.
-HUGE = (1 << 18, 1 << 17)
+
+def _over_dram_limit():
+    # Tile-aligned bf16 rows with one or more banks' worth of pages beyond capacity.
+    profile = device_profile()
+    width = 4096
+    row_block_bytes = 32 * width * 2
+    return (profile.dram_total_bytes // row_block_bytes + 1) * 32, width
 
 
 def _check_capture_oom(kohakutt):
@@ -18,13 +25,14 @@ def _check_capture_oom(kohakutt):
     host = torch.randn(256, 512, generator=gen, dtype=torch.bfloat16)
     x = host.to("tt")
     calls = []
+    too_large = _over_dram_limit()
 
     def step(t):
         calls.append(1)
         out = t * 2 + 1
         if len(calls) == 2:
             # The second call is the capture (the first is the prepare pass).
-            torch.empty(HUGE, dtype=torch.bfloat16, device=t.device)
+            torch.empty(too_large, dtype=torch.bfloat16, device=t.device)
         return out
 
     with torch.no_grad():

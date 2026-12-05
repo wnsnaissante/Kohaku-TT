@@ -1,5 +1,5 @@
 """The flash attention example (examples/kernels/dsl_metal/flash_km.py) verifies in
-every lane length on the p150 grid, and its plan takes each query tile row once, in
+P150A and n150s grids, and its plan takes each query tile row once, in
 the backend kernel's block sizes and lane lengths at the benchmark shapes."""
 
 import pytest
@@ -8,25 +8,35 @@ from km_programs import MACHINE, example
 import kohakutt.dsl.metal as km
 
 DTYPES = {"q": "bfloat16", "k": "bfloat16", "v": "bfloat16", "out": "bfloat16"}
+MACHINES = [MACHINE, km.N150S_WORKER, km.N150S_ETH]
+MACHINE_IDS = ["p150a", "n150s-worker", "n150s-eth"]
 
 
 @pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("length", [1, 2, 5, 10])
-def test_every_lane_length_verifies(causal, length):
+@pytest.mark.parametrize("machine", MACHINES, ids=MACHINE_IDS)
+def test_lane_lengths_verify(causal, machine):
     flash = example("flash_km")
-    program = flash.flash_program.trace(MACHINE, DTYPES, causal=causal, length=length)
-    readers = [k for k in program.kernels.values() if k.role == "dm0"]
-    assert len(readers) == (1 if length == 1 else 2 * (MACHINE.rows // length))
-    assert km.source(program, "compute").count("fk::exp_section(") == 1
+    for length in range(1, machine.rows + 1):
+        if machine.rows % length:
+            continue
+        program = flash.flash_program.trace(
+            machine, DTYPES, causal=causal, length=length
+        )
+        readers = [k for k in program.kernels.values() if k.role == "dm0"]
+        assert len(readers) == (1 if length == 1 else 2 * (machine.rows // length))
+        assert km.source(program, "compute").count("fk::exp_section(") == 1
 
 
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("shape", [(1, 14, 64), (2, 3, 10), (1, 24, 138), (4, 16, 7)])
-def test_the_plan_takes_each_row_once(causal, shape):
+@pytest.mark.parametrize("machine", MACHINES, ids=MACHINE_IDS)
+def test_the_plan_takes_each_row_once(causal, shape, machine):
     flash = example("flash_km")
     b, h, sqt = shape
-    for length in (1, 2, 5, 10):
-        lanes, span = MACHINE.cols * (MACHINE.rows // length), length * 13
+    for length in range(1, machine.rows + 1):
+        if machine.rows % length:
+            continue
+        lanes, span = machine.cols * (machine.rows // length), length * 13
         chunks = (flash.causal_chunks if causal else flash.lane_chunks)(
             b * h, sqt, span, lanes
         )

@@ -7,13 +7,20 @@ import gc
 import pytest
 import torch
 import torch._dynamo
-from transformers import Qwen2ForCausalLM
 
 import kohakutt
-from kohakutt.bench.models.census import hf_config
 from kohakutt.torch_backend import compiler as tt_compile
 from kohakutt.torch_backend import trace as trace_module
 from kohakutt.torch_backend.trace import Captured
+
+try:
+    from transformers import Qwen2ForCausalLM
+
+    from kohakutt.bench.models.census import hf_config
+except ModuleNotFoundError as error:
+    if error.name != "transformers":
+        raise
+    Qwen2ForCausalLM = None
 
 
 def _step(state, x):
@@ -123,6 +130,7 @@ def test_dropped_trace_leaves_no_bookkeeping(native):
 
 
 @pytest.mark.hw
+@pytest.mark.skipif(Qwen2ForCausalLM is None, reason="needs transformers")
 def test_hf_generate_replays_and_retained_caches_keep_values(native):
     tt_compile.register()
     torch._dynamo.reset()

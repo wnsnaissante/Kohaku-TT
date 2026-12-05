@@ -5,9 +5,11 @@ refuses when they are built."""
 import json
 
 import pytest
+import test_km_verify_seeded as seeded
 from km_programs import example
 
 import kohakutt.dsl.metal as km
+import kohakutt.dsl.metal.bridge as bridge
 from km_lanes import MACHINE, lane_program
 
 
@@ -16,10 +18,8 @@ def _gemm():
 
 
 def _spec(program, count):
-    from kohakutt.dsl.metal.bridge import spec
-
     sources = {name: f"{name}.cpp" for name in program.kernels}
-    return json.loads(spec(program, sources, count, None))
+    return json.loads(bridge.spec(program, sources, count, None))
 
 
 def test_lane_program_verifies_and_emits_the_handshake():
@@ -36,8 +36,6 @@ def test_lane_program_verifies_and_emits_the_handshake():
 
 
 def test_lane_description_has_variants_and_core_coordinates(monkeypatch):
-    import kohakutt.dsl.metal.bridge as bridge
-
     monkeypatch.setattr(bridge, "_compute_options", lambda *_: {})
     spec = _spec(lane_program(), MACHINE.cores)
     kernels = {k["source"]: k for k in spec["kernels"]}
@@ -54,9 +52,10 @@ def test_lane_description_has_variants_and_core_coordinates(monkeypatch):
     assert recv[(3, 2)] == [{"noc": [3, 0, 0]}, {"noc": [3, 0, 1]}]
 
 
-def test_gemm_program_verifies_with_its_lane_and_passes():
+@pytest.mark.parametrize("machine", [km.P150A, km.N150S_WORKER, km.N150S_ETH])
+def test_gemm_program_verifies_with_its_lane_and_passes(machine):
     module = _gemm()
-    program = module.traced(11, 10)
+    program = module.traced(machine.cols, machine.rows)
     names = sorted(program.kernels)
     assert names == ["compute", "dm1", "w_recv", "w_send"]
     compute = km.source(program, "compute")
@@ -65,9 +64,31 @@ def test_gemm_program_verifies_with_its_lane_and_passes():
     )
     assert compute.count("pack_reconfig_l1_acc(1);") == 1
     assert "copy_block(cb_part, 0, 0, sub);" in compute
-    values = module.plan(128, 32, 24, 11, 10, one_d=True)
+    values = module.plan(128, 32, 24, machine.cols, machine.rows, one_d=True)
     assert values["nk"] == 2 and values["pcm"] == 2
-    assert program.core_count(values) == 110
+    assert program.core_count(values) == machine.cores
+
+
+@pytest.mark.parametrize(
+    "machine,spans",
+    [
+        (km.P150A, ((0, 5), (6, 10))),
+        (km.N150S_WORKER, ((0, 3), (4, 7))),
+        (km.N150S_ETH, ((0, 3), (4, 7))),
+    ],
+)
+def test_gemm_two_dimensional_lanes_follow_the_panels(machine, spans):
+    module = _gemm()
+    assert module.panels_for(machine.cols) == spans
+    program = module.traced(machine.cols, machine.rows, two_d=True)
+    assert sorted(lane.name for lane in program.lanes) == ["a0", "a1", "w"]
+    km.verify(program)
+
+
+def test_gemm_crops_live_panels_to_the_launch_grid(monkeypatch):
+    module = _gemm()
+    monkeypatch.setattr(module, "panels", lambda: ((0, 2), (3, 7)))
+    assert module.panels_for(6) == ((0, 2), (3, 5))
 
 
 def test_refused_when_built():
@@ -117,8 +138,6 @@ def test_matmul_passes_take_a_block_sized_partials_buffer():
 
 
 def test_counterparts_of_the_new_seeds_verify():
-    import test_km_verify_seeded as seeded
-
     seeded.loop_over_a_loop_variable("v", same=True)
     seeded.copy_of_sub_pages(rounded=False)
 

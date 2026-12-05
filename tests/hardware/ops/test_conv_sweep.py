@@ -19,6 +19,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+import kohakutt
+from kohakutt.device.info import device_profile
+
 KERNELS = (1, 2, 3, 5, 7, 11)
 STRIDES = (1, 2, 3, 4)
 DILATIONS = (1, 2)
@@ -91,8 +94,6 @@ def tensors(cell):
 def timed(fn, iters, batches=3):
     """Warm device-synchronized seconds per call of fn: two warm-up calls, then the
     fastest of `batches` batches of `iters` calls."""
-    import kohakutt
-
     for _ in range(2):
         fn()
     kohakutt.synchronize()
@@ -125,8 +126,6 @@ def backward(grad, x, w, args, mask):
 
 
 def run_cell(cell, iters=10, ttnn=True):
-    import kohakutt
-
     x, wt, grad, conv, args = tensors(cell)
     xt, wtt, gt = (t.bfloat16().to("tt") for t in (x, wt, grad))
     row = {"cell": cell[0], "shape": list(cell[1:])}
@@ -206,14 +205,13 @@ def passes(e):
     return "cos" in e and e["cos"] >= min(0.9999, e["cpu_cos"] - 1e-4)
 
 
-CORES, CLOCK, DRAM_BPS = 110, 1.35e9, 512e9
 MATMUL_CYCLES = 64  # one 32 x 32 x 32 tile product at HiFi4: 4 phases x 16 MVMUL
 
 
-def roofline(shape):
+def roofline(shape, profile):
     """Forward lower bound (microseconds) and its resource: the gather's sparse tile
     products on all cores at HiFi4 ("FPU") or the three programs' DRAM bytes at
-    512 GB/s ("DRAM"), whichever is larger."""
+    the device's nominal bandwidth ("DRAM"), whichever is larger."""
     n, c, h, w, o, groups, k, s, d, p = shape
     one_d = h == 1
     kh, sh, dh, ph = (1, 1, 1, 0) if one_d else (k, s, d, p)
@@ -232,7 +230,8 @@ def roofline(shape):
             union.update(range(first // 32, last // 32 + 1))
         read += len(union)
     m = -(-n * oh * ow // 32)
-    fpu = m * kt * kh * k * MATMUL_CYCLES / CORES / CLOCK
+    cores = profile.grid_x * profile.grid_y
+    fpu = m * kt * kh * k * MATMUL_CYCLES / cores / profile.clock_hz
     rows = (32 + d * (k - 1)) * kh if s == 1 else 32 * kh * k
     gather = m * rows * read * 64 + m * 32 * ot * 64
     layout = (
@@ -241,11 +240,11 @@ def roofline(shape):
         + m * 32 * ot * 64
         + n * o * oh * ow * 2
     )
-    dram = (gather + layout) / DRAM_BPS
+    dram = (gather + layout) / profile.dram_bw_bps
     return max(fpu, dram) * 1e6, "FPU" if fpu >= dram else "DRAM"
 
 
-def markdown(rows):
+def markdown(rows, profile):
     """The sweep as a markdown summary and table."""
     lines = []
     stats = {"cells": len(rows), "own": 0, "numerics": 0, "misses": 0}
@@ -280,7 +279,7 @@ def markdown(rows):
         misses = sum(e.get("warm_misses", 0) for e in (f, di, wg))
         tt = fmt(tn.get("ms"), ".3f") if "error" not in tn else "n/a"
         ratio = tn["ms"] / f["ms"] if "ms" in tn and "ms" in f else None
-        bound, binds = roofline(r["shape"])
+        bound, binds = roofline(r["shape"], profile)
         frac = bound / (f["ms"] * 1e3) if "ms" in f else None
         lines.append(
             f"| {r['cell']} | {fmt(f.get('ms'), '.3f')} | {bound:.1f} ({binds}) | "
@@ -307,8 +306,6 @@ def test_conv_sweep_smoke(native):
 
 
 def main():
-    import kohakutt
-
     ap = argparse.ArgumentParser()
     ap.add_argument("--chip", type=int, default=0)
     ap.add_argument("--json", required=True)
@@ -333,6 +330,7 @@ def main():
     kohakutt.open(a.chip)
     rows = []
     try:
+        profile = device_profile()
         for cell in cells:
             t0 = time.time()
             rows.append(run_cell(cell, a.iters, not a.no_ttnn))
@@ -349,7 +347,7 @@ def main():
         kohakutt.close()
     if a.md:
         with open(a.md, "w") as f:
-            f.write(markdown(rows))
+            f.write(markdown(rows, profile))
 
 
 if __name__ == "__main__":
