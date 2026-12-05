@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <utility>
 
-#include "api/compute/bcast.h"
+#include "../../common/row_bcast.hpp"
 #include "api/compute/cb_api.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
@@ -142,8 +142,8 @@ namespace {
 
     inline void row_bcast(uint32_t cb, uint32_t tile, uint32_t dst) {
         reconfig_data_format(cb, cb);
-        unary_bcast_init<BroadcastType::ROW>(cb);
-        unary_bcast<BroadcastType::ROW>(cb, tile, dst);
+        ktt_row_bcast::init(cb);
+        ktt_row_bcast::tile(cb, tile, dst);
     }
 
     inline void fill(uint32_t dst, float v) {

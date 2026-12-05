@@ -34,6 +34,7 @@ kohakutt_native = [
     "_ktt_native.so",
     "csrc/aten/*/ktt_*/*.cpp",
     "csrc/aten/*/ktt_*/*.hpp",
+    "csrc/aten/common/*.hpp",
     "include/ktt/extension/*.hpp",
     "cmake/*.cmake",
 ]

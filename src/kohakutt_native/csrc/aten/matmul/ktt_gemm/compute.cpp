@@ -4,7 +4,7 @@
 // the bias row (CB 3) broadcast to every row. Repeats `iters` times (1 in normal use).
 #include <cstdint>
 
-#include "api/compute/bcast.h"
+#include "../../common/row_bcast.hpp"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
@@ -66,11 +66,11 @@ void kernel_main() {
 #ifdef HAS_BIAS
                     if (kblk == 0) {
                         reconfig_data_format(cb_w, cb_bias, cb_a, cb_bias);
-                        unary_bcast_init<BroadcastType::ROW>(cb_bias);
+                        ktt_row_bcast::init(cb_bias);
                         for (uint32_t t = 0; t < sub; ++t) {
-                            unary_bcast<BroadcastType::ROW>(cb_bias, j + t % sw, t);
+                            ktt_row_bcast::tile(cb_bias, j + t % sw, t);
                         }
-                        unary_bcast_uninit<BroadcastType::ROW>(cb_bias);
+                        ktt_row_bcast::uninit(cb_bias);
                         reconfig_data_format(cb_bias, cb_w, cb_bias, cb_a);
                         matmul_block_init(cb_a, cb_w, transpose, sw, sh, kb);
                     }

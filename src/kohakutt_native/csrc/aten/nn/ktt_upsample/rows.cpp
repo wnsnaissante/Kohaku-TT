@@ -389,7 +389,7 @@ void kernel_main() {
     const uint32_t workers = get_common_arg_val<uint32_t>(a++);
     const uint32_t units = get_common_arg_val<uint32_t>(a++);
     const uint32_t mode = get_common_arg_val<uint32_t>(a++);
-    const uint32_t elem = get_common_arg_val<uint32_t>(a++);
+    constexpr uint32_t elem = ELEM_BYTES;
     const uint32_t kh = get_common_arg_val<uint32_t>(a++);
     const uint32_t kw = get_common_arg_val<uint32_t>(a++);
     const uint32_t h = get_common_arg_val<uint32_t>(a++);
@@ -421,19 +421,15 @@ void kernel_main() {
         (static_cast<uint64_t>(units) * (worker + 1)) / workers
     );
     const Geometry g{kh, kw, h, w, iht, iwt, oht, owt, count};
-    const bool bf16 = elem == 2;
+    constexpr uint32_t words = 4 * elem;
     if (mode == 2) {
-        bf16 ? planes_by_tile<8>(g, in, out, cache, out_base, first, last)
-             : planes_by_tile<16>(g, in, out, cache, out_base, first, last);
+        planes_by_tile<words>(g, in, out, cache, out_base, first, last);
     } else if (mode == 3) {
-        bf16 ? rows_by_image_row<8>(g, in, out, cache, out_base, first, last)
-             : rows_by_image_row<16>(g, in, out, cache, out_base, first, last);
+        rows_by_image_row<words>(g, in, out, cache, out_base, first, last);
     } else if (mode == 1) {
-        bf16 ? rows_any<8>(g, in, out, cache, out_base, first, last)
-             : rows_any<16>(g, in, out, cache, out_base, first, last);
+        rows_any<words>(g, in, out, cache, out_base, first, last);
     } else {
-        bf16 ? planes_any<8>(g, in, out, cache, out_base, first, last)
-             : planes_any<16>(g, in, out, cache, out_base, first, last);
+        planes_any<words>(g, in, out, cache, out_base, first, last);
     }
     noc_async_read_barrier();  // a read-ahead past the last unit (mode 3)
     noc_async_write_barrier();

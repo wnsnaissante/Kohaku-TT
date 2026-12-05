@@ -124,10 +124,10 @@ namespace ktt::bridge::ktt_upsample {
             });
         }
 
-        // Common runtime args of rows.cpp (addresses, workers, units, then mode, elem,
+        // Common runtime args of rows.cpp (addresses, workers, units, then mode,
         // kh, kw, H, W, tile counts, planes / images), and its per-core arg (the core
         // index).
-        constexpr uint32_t kRowsCommon = 15, kRowsArgs = 1;
+        constexpr uint32_t kRowsCommon = 14, kRowsArgs = 1;
 
         // rows.cpp over `units` work units of `out` from `x` on both data-movement
         // RISCs: per RISC an input tile cache of 4 tiles (2 when L1 is short) and two
@@ -205,7 +205,8 @@ namespace ktt::bridge::ktt_upsample {
                         .compile_time_args = ct,
                         .defines =
                             {{"ROLE", std::to_string(role)},
-                             {"SLOTS", std::to_string(slots)}},
+                             {"SLOTS", std::to_string(slots)},
+                             {"ELEM_BYTES", std::to_string(elem)}},
                         .runtime_args = args,
                         .common_runtime_args = common
                     };
@@ -261,14 +262,13 @@ namespace ktt::bridge::ktt_upsample {
         ));
         const uint32_t iht = (h + 31) / 32, iwt = (w + 31) / 32;
         const uint32_t oht = (h * kh + 31) / 32, owt = (w * kw + 31) / 32;
-        const uint32_t elem = x.dtype() == DataType::FLOAT32 ? 4 : 2;
         // Factors dividing 32: one unit per input tile (mode 2).
         const bool tiled = 32 % kh == 0 && 32 % kw == 0;
         return row_copy(
             x,
             out,
             planes * (tiled ? iht * iwt : oht * owt),
-            {tiled ? 2u : 0u, elem, kh, kw, h, w, iht, iwt, oht, owt, planes}
+            {tiled ? 2u : 0u, kh, kw, h, w, iht, iwt, oht, owt, planes}
         );
     }
 
@@ -293,7 +293,6 @@ namespace ktt::bridge::ktt_upsample {
         ));
         const uint32_t iht = (images * h * w + 31) / 32, ct = (c + 31) / 32;
         const uint32_t oht = (pixels + 31) / 32;
-        const uint32_t elem = x.dtype() == DataType::FLOAT32 ? 4 : 2;
         // Output image rows of whole tiles: one unit per (input image row, channel
         // tile) (mode 3).
         const bool whole = w * kw % 32 == 0;
@@ -301,7 +300,7 @@ namespace ktt::bridge::ktt_upsample {
             x,
             out,
             whole ? images * h * ct : oht * ct,
-            {whole ? 3u : 1u, elem, kh, kw, h, w, iht, ct, oht, ct, images}
+            {whole ? 3u : 1u, kh, kw, h, w, iht, ct, oht, ct, images}
         );
     }
 

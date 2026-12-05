@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <utility>
 
-#include "api/compute/bcast.h"
+#include "../../common/row_bcast.hpp"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -256,8 +256,8 @@ void kernel_main() {
             copy(cb_s, 0, 2);
             if (has_gamma) {
                 reconfig_data_format(cb_g, cb_g);
-                unary_bcast_init<BroadcastType::ROW>(cb_g);
-                unary_bcast<BroadcastType::ROW>(cb_g, j, 3);
+                ktt_row_bcast::init(cb_g);
+                ktt_row_bcast::tile(cb_g, j, 3);
             } else {
                 fill(3, 1.0f);
             }

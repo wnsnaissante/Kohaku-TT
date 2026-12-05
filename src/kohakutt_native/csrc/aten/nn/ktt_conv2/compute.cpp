@@ -21,9 +21,19 @@ namespace {
     // Tilizes the kct channel tiles of a tap from CB `icb`, its first row `first`
     // 64-byte units from the CB's read pointer (rows as far apart as the width
     // tilize_init was given), into CB `ocb` tiles 0 .. kct - 1.
-    ALWI void tilize_tap(uint32_t icb, uint32_t first, uint32_t kct, uint32_t ocb) {
+    ALWI void tilize_tap(
+        uint32_t icb,
+        uint32_t first,
+        uint32_t kct,
+        [[maybe_unused]] uint32_t block_ct_dim,
+        uint32_t ocb
+    ) {
         for (uint32_t k = 0; k < kct; ++k) {
+#if defined(ARCH_WORMHOLE)
+            UNPACK((llk_unpack_tilize(icb, first + k, block_ct_dim)));
+#else
             UNPACK((llk_unpack_tilize(icb, first + k)));
+#endif
         }
         for (uint32_t t = 0; t < kct; ++t) {
             MATH((llk_math_wait_for_dest_available()));
@@ -99,7 +109,8 @@ void kernel_main() {
                 // and weights.
                 reconfig_data_format_srca(last_a, cb_in);
                 pack_reconfig_data_format(cb_act);
-                tilize_init(cb_in, per * kct, cb_act);
+                const uint32_t block_ct_dim = per * kct;
+                tilize_init(cb_in, block_ct_dim, cb_act);
                 uint32_t ta = t0 / ph.nw, tb = t0 - ta * ph.nw;
                 for (uint32_t t = t0; t < t1; ++t) {
                     DeviceZoneScopedN("c-tilize");
@@ -110,11 +121,12 @@ void kernel_main() {
                             cb_window,
                             ta * page_units + (ph.coff[tb] - ph.clo) * kct,
                             kct,
+                            block_ct_dim,
                             cb_act
                         );
                     } else {
                         cb_wait_front(cb_rows, s.kpages);
-                        tilize_tap(cb_rows, 0, kct, cb_act);
+                        tilize_tap(cb_rows, 0, kct, block_ct_dim, cb_act);
                         cb_pop_front(cb_rows, s.kpages);
                     }
                     cb_push_back(cb_act, s.kpages);

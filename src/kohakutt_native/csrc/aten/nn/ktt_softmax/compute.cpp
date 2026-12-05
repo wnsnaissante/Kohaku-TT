@@ -17,6 +17,9 @@
 #include "args.hpp"
 
 #ifdef TRISC_MATH
+#if defined(ARCH_WORMHOLE)
+#include "ckernel_sfpu_recip.h"
+#endif
 namespace ckernel::sfpu {
 
     // Units: tile 32, face 8 (f: rows 16 (f / 2), columns 16 (f % 2)); unit d: rows 4
@@ -56,14 +59,30 @@ namespace ckernel::sfpu {
 
     // exp(v): -inf and underflow to 0, NaN (either sign) to NaN.
     sfpi_inline sfpi::vFloat ex(sfpi::vFloat v) {
-        return _sfpu_exp_fp32_accurate_<false>(v);
+        sfpi::vFloat y = _sfpu_exp_fp32_accurate_<false>(v);
+#if defined(ARCH_WORMHOLE)
+        // The WH range reduction converts to a 16-bit integer. Beyond that
+        // range the polynomial can overflow even for a negative input.
+        v_if((sfpi::as<sfpi::vInt>(v) & 0x7fffffff) > kExpMask) {
+            y = v;
+        }
+        v_elseif(v < -88.0f) {
+            y = 0.0f;
+        }
+        v_endif;
+#endif
+        return y;
     }
 
     // 1 / x for a finite x > 0.
     sfpi_inline sfpi::vFloat recip(sfpi::vFloat x) {
+#if defined(ARCH_WORMHOLE)
+        return sfpu_reciprocal_iter<2>(x);
+#else
         sfpi::vFloat y = sfpi::approx_recip(x);
         y = y * (2.0f - x * y);
         return y * (2.0f - x * y);
+#endif
     }
 
     // r, or NaN where m is not finite (a row max of -inf: every element -inf).
@@ -105,7 +124,7 @@ namespace ckernel::sfpu {
             sfpi::dst_reg += 2;
         }
         const sfpi::vInt col = sfpi::vConstTileId & 14;
-        const sfpi::vInt row = sfpi::vConstTileId >> 4;
+        const sfpi::vInt row = sfpi::shft(sfpi::vConstTileId, -4, sfpi::ShiftMode::Logical);
         const float fill = kNeg ? -std::numeric_limits<float>::infinity() : 0.0f;
         const int nc = static_cast<int>(cols), nr = static_cast<int>(rows);
 #pragma GCC unroll 32
@@ -364,6 +383,9 @@ void kernel_main() {
     const bool group = gsize > 1;
 
     compute_kernel_hw_startup(cb_x, cb_y);
+#if defined(ARCH_WORMHOLE)
+    MATH((sfpu::sfpu_reciprocal_init<>()));
+#endif
 
     while (true) {
         cb_wait_front(cb_row, 1);
