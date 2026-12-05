@@ -75,6 +75,17 @@ def test_unpack_variants():
         assert f"    {line}\n" in text or f"{line}\n" in text, line
 
 
+def test_row_broadcast_into_bf16_dst_uses_unary_unpack():
+    def body(c, a, b):
+        c.init("bcast_row", a)
+        c.bcast(a, 1, 2, "row")
+
+    text = _compute(body, fp32_dest=False)
+    assert "unary_bcast_init<BroadcastType::ROW>(cb_a);" in text
+    assert "unary_bcast<BroadcastType::ROW>(cb_a, 1, 2);" in text
+    assert "ktt_row_bcast" not in text
+
+
 def test_matmul_takes_runtime_shapes():
     def body(c, a, b):
         nt = c.program.runtime("nt", choices=(1, 2, 4))

@@ -56,7 +56,7 @@ def test_bias_and_activation_run_on_the_accumulator():
     (call,) = _calls(program)
     assert call.b == 2  # the bias sits past the two accumulator slots
     source = km.source(program, "compute")
-    assert "unary_bcast<BroadcastType::ROW>" in source and "matmul_block(" in source
+    assert "ktt_row_bcast::tile(cb_b," in source and "matmul_block(" in source
 
 
 def test_report_names_the_multiply_work():

@@ -24,25 +24,42 @@ namespace ktt_binary {
         constexpr uint32_t zero = p_sfpu::LCONST_0, one = p_sfpu::LCONST_1;
         // A tile is 64 Dst rows; +2 selects the odd columns.
         const uint32_t a = in0 * 64, b = in1 * 64, o = out * 64;
-        // SFPMUL's modifier 1 negates the product. With s_a, s_b the signs of the
-        // operands' imaginary parts: re = ar br - s_a s_b ai bi, im = s_b ar bi + s_a
-        // ai br.
-        constexpr uint32_t neg_ii = CONJ_A == CONJ_B ? 1 : 0;
-        constexpr uint32_t neg_ri = CONJ_B ? 1 : 0;
-        constexpr uint32_t neg_ir = CONJ_A ? 1 : 0;
+#if defined(ARCH_WORMHOLE)
+        // The LLK selects address modifier bank 4..7. Encode its two-bit slot:
+        // a literal 7 spills into the FP format field.
+        constexpr uint32_t addr_mod = ADDR_MOD_3;
+        constexpr uint32_t format = static_cast<uint32_t>(InstrModLoadStore::FP32);
+#else
+        constexpr uint32_t addr_mod = ADDR_MOD_7, format = 0;
+#endif
         for (uint32_t group = 0; group < 4; ++group) {
-            TT_SFPLOAD(L0, 0, ADDR_MOD_7, a);
-            TT_SFPLOAD(L1, 0, ADDR_MOD_7, a + 2);
-            TT_SFPLOAD(L2, 0, ADDR_MOD_7, b);
-            TT_SFPLOAD(L3, 0, ADDR_MOD_7, b + 2);
+            TT_SFPLOAD(L0, format, addr_mod, a);
+            TT_SFPLOAD(L1, format, addr_mod, a + 2);
+            TT_SFPLOAD(L2, format, addr_mod, b);
+            TT_SFPLOAD(L3, format, addr_mod, b + 2);
             TTI_SFPMUL(L0, L2, zero, L4, 0);
-            TTI_SFPMUL(L1, L3, zero, L5, neg_ii);
-            TTI_SFPMUL(L0, L3, zero, L6, neg_ri);
-            TTI_SFPMUL(L1, L2, zero, L7, neg_ir);
+#if defined(ARCH_WORMHOLE)
+            if constexpr (CONJ_A) {
+                TTI_SFPMOV(0, L1, L1, sfpi::SFPMOV_MOD1_COMPSIGN);
+            }
+            if constexpr (CONJ_B) {
+                TTI_SFPMOV(0, L3, L3, sfpi::SFPMOV_MOD1_COMPSIGN);
+            }
+            TTI_SFPMUL(L1, L3, zero, L5, 0);
+            TTI_SFPMUL(L0, L3, zero, L6, 0);
+            TTI_SFPMUL(L1, L2, zero, L7, 0);
+            // Negate ai * bi after the independent imaginary products.
+            TTI_SFPMOV(0, L5, L5, sfpi::SFPMOV_MOD1_COMPSIGN);
+#else
+            // Blackhole can negate each product in the multiply itself.
+            TTI_SFPMUL(L1, L3, zero, L5, (CONJ_A == CONJ_B));
+            TTI_SFPMUL(L0, L3, zero, L6, CONJ_B);
+            TTI_SFPMUL(L1, L2, zero, L7, CONJ_A);
+#endif
             TTI_SFPADD(one, L4, L5, L4, 0);
             TTI_SFPADD(one, L6, L7, L6, 0);
-            TT_SFPSTORE(L4, 0, ADDR_MOD_7, o);
-            TT_SFPSTORE(L6, 0, ADDR_MOD_7, o + 2);
+            TT_SFPSTORE(L4, format, addr_mod, o);
+            TT_SFPSTORE(L6, format, addr_mod, o + 2);
             TTI_INCRWC(0, 4, 0, 0);
         }
     }

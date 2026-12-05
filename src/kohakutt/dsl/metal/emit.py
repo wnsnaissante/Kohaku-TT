@@ -5,6 +5,7 @@ under a name made from its content.
 import hashlib
 import os
 import textwrap
+from importlib.resources import files
 from pathlib import Path
 
 from kohakutt.dsl.metal.binding import Expr
@@ -97,8 +98,15 @@ RESTORE = (
     "// Puts back the vector unit's shared -1.0 constant and lane predication (on,",
     "// every flag set): the state other kernels assume.",
     "inline void restore_constants() {",
+    "#if defined(ARCH_WORMHOLE)",
+    "    TTI_SFPENCC(3, 0, 0, 10);  // Enable every lane before writing LREG0.",
+    "    TTI_SFPNOP;",
+    "    TTI_SFPLOADI(ckernel::p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0xbf80);",
+    "    TTI_SFPCONFIG(0, ckernel::p_sfpu::LREG11, 0);",
+    "#else",
     "    ckernel::sfpu::_restore_lconst_neg1_();",
     "    TTI_SFPENCC(3, 0, 0, 10);",
+    "#endif",
     "    TTI_SFPNOP;",
     "}",
 )
@@ -137,12 +145,19 @@ def _format(s):
     return f"reconfig_data_format(cb_{s.srca.name}, cb_{s.srcb.name})"
 
 
-def _copy(s):
-    return UNPACK_CALLS[s.kind].format(
+def _copy(s, template=None):
+    return (template or UNPACK_CALLS[s.kind]).format(
         cb=f"cb_{s.cb.name}",
         index=s.index.cpp(),
         dst=_text(s.dst),
         count=_text(s.count),
+    )
+
+
+def _fp32_row(kernel, s):
+    return kernel.options.get("fp32_dest") and (
+        (isinstance(s, Init) and s.name == "bcast_row")
+        or (isinstance(s, Copy) and s.kind == "bcast_row")
     )
 
 
@@ -714,6 +729,22 @@ class _Source:
             add(depth, "}")
         elif isinstance(s, Waypoint):
             add(depth, f'WAYPOINT("{s.name}");')
+        elif _fp32_row(self.kernel, s):
+            if self.shared_sfpu:
+                # Only the Wormhole row copy uses the shared vector unit.
+                add(0, "#if defined(ARCH_WORMHOLE)")
+                add(depth, "MATH((math_vector_begin()));")
+            call = (
+                f"ktt_row_bcast::init(cb_{s.cb.name})"
+                if isinstance(s, Init)
+                else _copy(s, "ktt_row_bcast::tile({cb}, {index}, {dst})")
+            )
+            add(depth, f"{call};")
+            if self.shared_sfpu:
+                add(depth, "MATH((math_vector_end()));")
+                add(0, "#else")
+                add(depth, f"{COMPUTE_CALLS[type(s)](s)};")
+                add(0, "#endif")
         elif type(s) in COMPUTE_CALLS:
             guarded = self.shared_sfpu and _math_sfpu(s)
             if guarded:
@@ -763,6 +794,12 @@ def source(program, name):
     add(0, "")
     for header in _includes(kernel):
         add(0, f'#include "{header}"')
+    if any(_fp32_row(kernel, s) for s, _ in walk(kernel.body)):
+        # Embed the packaged native helper so cached sources are self-contained
+        # and their content hashes include the implementation.
+        header = files("kohakutt_native") / "csrc/aten/common/row_bcast.hpp"
+        add(0, "")
+        out.lines.extend(header.read_text().splitlines())
     math = sorted({h for fn in kernel.helpers for h in getattr(fn, "headers", ())})
     # Vector-unit code compiles for the threads that issue it.
     guard = MATH_GUARD

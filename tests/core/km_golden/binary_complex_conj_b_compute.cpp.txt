@@ -12,7 +12,6 @@
 
 namespace {
 
-    // re = ar br -+ ai bi, im = +- ar bi +- ai br: SFPMUL's modifier 1 negates.
     inline void complex_mul_face(uint32_t in0, uint32_t in1, uint32_t out) {
         using namespace ckernel;
         constexpr uint32_t L0 = p_sfpu::LREG0, L1 = p_sfpu::LREG1;
@@ -22,19 +21,35 @@ namespace {
         constexpr uint32_t zero = p_sfpu::LCONST_0, one = p_sfpu::LCONST_1;
         // A tile is 64 register rows; +2 selects the odd columns.
         const uint32_t a = in0 * 64, b = in1 * 64, o = out * 64;
+    #if defined(ARCH_WORMHOLE)
+        // The LLK selects the upper address-modifier bank; only encode its slot.
+        constexpr uint32_t addr_mod = ADDR_MOD_3;
+    #else
+        constexpr uint32_t addr_mod = ADDR_MOD_7;
+    #endif
         for (uint32_t group = 0; group < 4; ++group) {
-            TT_SFPLOAD(L0, 0, ADDR_MOD_7, a);
-            TT_SFPLOAD(L1, 0, ADDR_MOD_7, a + 2);
-            TT_SFPLOAD(L2, 0, ADDR_MOD_7, b);
-            TT_SFPLOAD(L3, 0, ADDR_MOD_7, b + 2);
+            TT_SFPLOAD(L0, 0, addr_mod, a);
+            TT_SFPLOAD(L1, 0, addr_mod, a + 2);
+            TT_SFPLOAD(L2, 0, addr_mod, b);
+            TT_SFPLOAD(L3, 0, addr_mod, b + 2);
             TTI_SFPMUL(L0, L2, zero, L4, 0);
+        #if defined(ARCH_WORMHOLE)
+            TTI_SFPMUL(L1, L3, zero, L5, 0);
+            TTI_SFPMUL(L0, L3, zero, L6, 0);
+            TTI_SFPMUL(L1, L2, zero, L7, 0);
+            if constexpr (0) { TTI_SFPMOV(0, L5, L5, 1); }
+            if constexpr (1) { TTI_SFPMOV(0, L6, L6, 1); }
+            TTI_SFPADD(one, L4, L5, L4, 0);
+            if constexpr (0) { TTI_SFPMOV(0, L7, L7, 1); }
+        #else
             TTI_SFPMUL(L1, L3, zero, L5, 0);
             TTI_SFPMUL(L0, L3, zero, L6, 1);
             TTI_SFPMUL(L1, L2, zero, L7, 0);
             TTI_SFPADD(one, L4, L5, L4, 0);
+        #endif
             TTI_SFPADD(one, L6, L7, L6, 0);
-            TT_SFPSTORE(L4, 0, ADDR_MOD_7, o);
-            TT_SFPSTORE(L6, 0, ADDR_MOD_7, o + 2);
+            TT_SFPSTORE(L4, 0, addr_mod, o);
+            TT_SFPSTORE(L6, 0, addr_mod, o + 2);
             TTI_INCRWC(0, 4, 0, 0);
         }
     }

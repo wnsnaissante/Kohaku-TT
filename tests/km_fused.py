@@ -3,38 +3,12 @@ arithmetic over up to four tensors once as a chain of tile ops and once as one
 generated function, each a metal-level program run with km.Launcher."""
 
 import kohakutt.dsl.metal as km
+from km_binary import complex_face
 
 f = km.sfpu
 
 # The backend's complex multiply of one face, in vector-unit instructions.
-HAND_COMPLEX_MUL = km.SfpuFn(
-    "hand_complex_mul",
-    """
-    inline void hand_complex_mul(uint32_t in0, uint32_t in1, uint32_t out) {
-        using namespace ckernel;
-        constexpr uint32_t L0 = p_sfpu::LREG0, L1 = p_sfpu::LREG1, L2 = p_sfpu::LREG2;
-        constexpr uint32_t L3 = p_sfpu::LREG3, L4 = p_sfpu::LREG4, L5 = p_sfpu::LREG5;
-        constexpr uint32_t L6 = p_sfpu::LREG6, L7 = p_sfpu::LREG7;
-        constexpr uint32_t zero = p_sfpu::LCONST_0, one = p_sfpu::LCONST_1;
-        const uint32_t a = in0 * 64, b = in1 * 64, o = out * 64;
-        for (uint32_t group = 0; group < 4; ++group) {
-            TT_SFPLOAD(L0, 0, ADDR_MOD_7, a);
-            TT_SFPLOAD(L1, 0, ADDR_MOD_7, a + 2);
-            TT_SFPLOAD(L2, 0, ADDR_MOD_7, b);
-            TT_SFPLOAD(L3, 0, ADDR_MOD_7, b + 2);
-            TTI_SFPMUL(L0, L2, zero, L4, 0);
-            TTI_SFPMUL(L1, L3, zero, L5, 1);
-            TTI_SFPMUL(L0, L3, zero, L6, 0);
-            TTI_SFPMUL(L1, L2, zero, L7, 0);
-            TTI_SFPADD(one, L4, L5, L4, 0);
-            TTI_SFPADD(one, L6, L7, L6, 0);
-            TT_SFPSTORE(L4, 0, ADDR_MOD_7, o);
-            TT_SFPSTORE(L6, 0, ADDR_MOD_7, o + 2);
-            TTI_INCRWC(0, 4, 0, 0);
-        }
-    }
-    """,
-)
+HAND_COMPLEX_MUL = complex_face(False, False)
 
 
 # ktt_flash's exp in its own instructions (sfpu.hpp exp_pair_body): out = 2^(in0 A +
@@ -49,6 +23,11 @@ FLASH_EXP_RAW = km.SfpuFn(
         constexpr uint32_t L3 = p_sfpu::LREG3, L4 = p_sfpu::LREG4, L5 = p_sfpu::LREG5;
         constexpr uint32_t L6 = p_sfpu::LREG6, L7 = p_sfpu::LREG7;
         constexpr uint32_t C512 = 11, CA = 12, CB2 = 13, CB1 = 14;
+    #if defined(ARCH_WORMHOLE)
+        constexpr uint32_t addr_mod = ADDR_MOD_3, shift_imm = 1;
+    #else
+        constexpr uint32_t addr_mod = ADDR_MOD_7, shift_imm = 5;
+    #endif
         auto load = [](uint32_t lreg, float x) {
             const uint32_t bits = __builtin_bit_cast(uint32_t, x);
             TT_SFPLOADI(lreg, sfpi::SFPLOADI_MOD0_UPPER, bits >> 16);
@@ -66,15 +45,15 @@ FLASH_EXP_RAW = km.SfpuFn(
         load(L6, 0.68127801f);
         const uint32_t a = in0 * 64, b = in1 * 64, o = out * 64;
         for (uint32_t group = 0; group < 4; ++group) {
-            TT_SFPLOAD(L7, 0, ADDR_MOD_7, b);
-            TT_SFPLOAD(L0, 0, ADDR_MOD_7, a);
-            TT_SFPLOAD(L3, 0, ADDR_MOD_7, a + 2);
+            TT_SFPLOAD(L7, 0, addr_mod, b);
+            TT_SFPLOAD(L0, 0, addr_mod, a);
+            TT_SFPLOAD(L3, 0, addr_mod, a + 2);
             TTI_SFPMAD(L0, CA, L7, L0, 0);
             TTI_SFPMAD(L3, CA, L7, L3, 0);
             TTI_SFPSWAP(0, L0, C512, 1);
             TTI_SFPSWAP(0, L3, C512, 1);
-            TTI_SFPSHFT(9, L0, L0, 5);
-            TTI_SFPSHFT(9, L3, L3, 5);
+            TTI_SFPSHFT(9, L0, L0, shift_imm);
+            TTI_SFPSHFT(9, L3, L3, shift_imm);
             TTI_SFPSETEXP(127, L0, L1, 1);
             TTI_SFPSETEXP(127, L3, L4, 1);
             TTI_SFPMAD(L1, CB2, CB1, L2, 0);
@@ -83,8 +62,8 @@ FLASH_EXP_RAW = km.SfpuFn(
             TTI_SFPMAD(L5, L4, L6, L5, 0);
             TTI_SFPSETEXP(0, L2, L0, 2);
             TTI_SFPSETEXP(0, L5, L3, 2);
-            TT_SFPSTORE(L0, 0, ADDR_MOD_7, o);
-            TT_SFPSTORE(L3, 0, ADDR_MOD_7, o + 2);
+            TT_SFPSTORE(L0, 0, addr_mod, o);
+            TT_SFPSTORE(L3, 0, addr_mod, o + 2);
             TTI_INCRWC(0, 4, 0, 0);
         }
     }

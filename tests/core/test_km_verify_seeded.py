@@ -2771,6 +2771,11 @@ def test_declared_constant_is_restored():
         good_compute(c, e)
 
     text = km.source(build(compute=compute), "compute")
+    wormhole, blackhole = text.split("#if defined(ARCH_WORMHOLE)")[1].split("#else")
+    assert wormhole.index("TTI_SFPENCC") < wormhole.index("TTI_SFPLOADI")
+    assert "sfpi::SFPLOADI_MOD0_FLOATB, 0xbf80" in wormhole
+    assert "TTI_SFPCONFIG(0, ckernel::p_sfpu::LREG11, 0)" in wormhole
+    assert "_restore_lconst_neg1_();" in blackhole
     assert text.rstrip().endswith("MATH((restore_constants()));\n}")
 
 
