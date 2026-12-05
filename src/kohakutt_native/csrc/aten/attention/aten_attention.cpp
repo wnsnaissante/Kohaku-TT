@@ -739,7 +739,8 @@ namespace ktt {
             // mesh-placed forward kept no statistics).
             if (!attn_bias.defined() && !mesh::placed_base(out)) {
                 auto out_handle = dense(op, out);
-                if (const auto entry = stats_of(out_handle); entry.stats) {
+                if (const auto entry = stats_of(out_handle); entry.stats &&
+                    (q.size(2) % 32 == 0 || bridge::flash_attention_enabled())) {
                     auto out_h = out_handle, k_h = entry.keys, v_h = entry.keys;
                     if (entry.keys) {
                         // A centred forward: v and the output less v's mean over the
@@ -782,7 +783,16 @@ namespace ktt {
             bridge::count_math_attention(true);
 
             // p = softmax(q k^T * s + mask), recomputed.
-            auto scores = at::matmul(q, k.transpose(-2, -1)) * s;
+            const int64_t group = q.size(1) / k.size(1);
+            auto keys = group == 1 ? k : k.repeat_interleave(group, 1);
+            auto values = group == 1 ? v : v.repeat_interleave(group, 1);
+            auto kv_grad = [&](at::Tensor t) {
+                return group == 1
+                    ? t
+                    : t.reshape({k.size(0), k.size(1), group, k.size(2), t.size(-1)})
+                          .sum(2);
+            };
+            auto scores = at::matmul(q, keys.transpose(-2, -1)) * s;
             if (attn_bias.defined()) {
                 scores = scores + additive_mask(attn_bias, q, k.size(2));
             }
@@ -792,18 +802,18 @@ namespace ktt {
             auto p = at::softmax(scores, -1);
 
             // ds: softmax backward of dp = g v^T (the math path's kernel).
-            auto dp = at::matmul(grad, v.transpose(-2, -1));
+            auto dp = at::matmul(grad, values.transpose(-2, -1));
             auto ds = at::_softmax_backward_data(dp, p, -1, p.scalar_type());
 
             at::Tensor gq, gk, gv, gbias;
             if (grad_input_mask[0]) {
-                gq = at::matmul(ds, k) * s;
+                gq = at::matmul(ds, keys) * s;
             }
             if (grad_input_mask[1]) {
-                gk = at::matmul(ds.transpose(-2, -1), q) * s;
+                gk = kv_grad(at::matmul(ds.transpose(-2, -1), q) * s);
             }
             if (grad_input_mask[2]) {
-                gv = at::matmul(p.transpose(-2, -1), grad);
+                gv = kv_grad(at::matmul(p.transpose(-2, -1), grad));
             }
             if (grad_input_mask[3] && attn_bias.defined()) {
                 gbias = at::sum_to(ds, attn_bias.sizes()).to(attn_bias.scalar_type());

@@ -4,6 +4,7 @@
 #include <torch/library.h>
 
 #include <cmath>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -140,6 +141,18 @@ namespace ktt {
             return dense(op, t.reshape({t.size(0), t.size(1) * t.size(2)}));
         }
 
+        void check_key_mask(
+            const char* op, const std::optional<at::Tensor>& mask, const at::Tensor& k
+        ) {
+            KTT_REQUIRE(
+                !mask ||
+                    (mask->dim() == 1 && mask->size(0) == k.size(0) &&
+                     mask->scalar_type() == at::kBFloat16),
+                op,
+                "the key mask must be bf16 [key tokens]"
+            );
+        }
+
         // The device handle [1, Tk] of key mask `mask` (bf16 [Tk]: added to each key's
         // scores, already divided by the scale, finite), or null.
         bridge::HandlePtr key_mask_handle(
@@ -148,13 +161,79 @@ namespace ktt {
             if (!mask) {
                 return nullptr;
             }
-            KTT_REQUIRE(
-                mask->dim() == 1 && mask->size(0) == k.size(0) &&
-                    mask->scalar_type() == at::kBFloat16,
-                op,
-                "the key mask must be bf16 [key tokens]"
-            );
+            check_key_mask(op, mask, k);
             return dense(op, mask->reshape({1, mask->size(0)}));
+        }
+
+        // A sequence of the packed batch in dense SDPA layout [1, heads, tokens, D].
+        // The causal diagonal is aligned at the last query and key.
+        struct Sequence {
+            at::Tensor q, k, v;
+            std::optional<at::Tensor> bias;
+            bool causal;
+
+            at::Tensor scores(double scale) const {
+                auto logits =
+                    (at::matmul(q.to(at::kFloat), k.transpose(-2, -1).to(at::kFloat)) *
+                     scale);
+                if (bias) {
+                    logits = logits + *bias;
+                }
+                if (causal) {
+                    auto future = at::ones({q.size(2), k.size(2)}, q.options()).triu(1);
+                    logits = (
+                        logits.masked_fill(
+                            future.to(at::kBool), -std::numeric_limits<double>::infinity()
+                        )
+                    );
+                }
+                return logits;
+            }
+        };
+
+        Sequence sequence(
+            const at::Tensor& q,
+            const at::Tensor& k,
+            const at::Tensor& v,
+            int64_t q0,
+            int64_t nq,
+            int64_t k0,
+            int64_t nk,
+            bool causal,
+            double scale,
+            const std::optional<at::Tensor>& key_mask
+        ) {
+            auto heads = [](at::Tensor t) {
+                return t.detach().transpose(0, 1).unsqueeze(0);
+            };
+            const int64_t group = q.size(1) / k.size(1);
+            auto kv = [&](const at::Tensor& t) {
+                auto a = heads(t.narrow(0, k0, nk));
+                return group == 1 ? a : a.repeat_interleave(group, 1);
+            };
+            Sequence seq{
+                heads(q.narrow(0, q0, nq)), kv(k), kv(v), std::nullopt, causal
+            };
+            if (key_mask) {
+                seq.bias = key_mask->narrow(0, k0, nk).to(at::kFloat) * scale;
+            }
+            if (causal && (seq.bias || nq != nk)) {
+                auto mask = at::zeros({nq, nk}, q.options().dtype(at::kFloat));
+                if (seq.bias) {
+                    mask = mask + *seq.bias;
+                }
+                const auto future = at::ones_like(mask).triu(nk - nq + 1);
+                seq.bias = (
+                    mask.masked_fill(
+                        future.to(at::kBool), -std::numeric_limits<double>::infinity()
+                    )
+                );
+                seq.causal = false;
+            }
+            if (seq.bias) {
+                seq.bias = seq.bias->reshape({1, 1, -1, nk});
+            }
+            return seq;
         }
 
         // Packed q [Tq, H, D], k [Tk, Hk, D], v [Tk, Hk, Dv] (bf16) with the offsets
@@ -181,6 +260,52 @@ namespace ktt {
             const double s = scale ? *scale
                                    : 1.0 / std::sqrt(static_cast<double>(q.size(2)));
             const int64_t tq = q.size(0), h = q.size(1), hk = k.size(1), dv = v.size(2);
+            if (!bridge::flash_attention_enabled()) {
+                std::vector<int64_t> lo, hi;
+                varlen::intervals(offsets(cu_q), offsets(cu_k), is_causal, lo, hi);
+                check_key_mask(op, key_mask, k);
+                std::vector<at::Tensor> pieces, lses;
+                for (size_t i = 1; i < cu_q.size(); ++i) {
+                    const auto nq = cu_q[i] - cu_q[i - 1], nk = cu_k[i] - cu_k[i - 1];
+                    if (nq == 0) {
+                        continue;
+                    }
+                    auto seq = (
+                        sequence(
+                            q,
+                            k,
+                            v,
+                            cu_q[i - 1],
+                            nq,
+                            cu_k[i - 1],
+                            nk,
+                            is_causal,
+                            s,
+                            key_mask
+                        )
+                    );
+                    auto y = (
+                        at::scaled_dot_product_attention(
+                            seq.q, seq.k, seq.v, seq.bias, 0.0, seq.causal, s
+                        )
+                    );
+                    pieces.push_back(y.squeeze(0).transpose(0, 1));
+                    if (stats) {
+                        lses.push_back(seq.scores(s).logsumexp(-1).squeeze(0));
+                    }
+                }
+                auto out_handle = merged(op, at::cat(pieces, 0));
+                auto out = wrap_output(out_handle, {tq, h * dv}, q.scalar_type())
+                               .view({tq, h, dv});
+                if (stats) {
+                    remember_stats(out_handle, nullptr, nullptr);
+                }
+                return {
+                    out,
+                    stats ? at::cat(lses, 1)
+                          : at::empty({0}, q.options().dtype(at::kFloat))
+                };
+            }
             // The keys' mean [1, Hk D] and the centred keys [Tk, Hk D].
             at::Tensor c2;
             bridge::HandlePtr keys;
@@ -264,6 +389,53 @@ namespace ktt {
                                    : 1.0 / std::sqrt(static_cast<double>(q.size(2)));
             const auto out_handle = merged(op, out);
             const auto entry = stats_of(out_handle);
+            if (!bridge::flash_attention_enabled() ||
+                (!entry.out.expired() && !entry.stats)) {
+                KTT_REQUIRE(
+                    !entry.out.expired(), op, "out has no saved forward statistics"
+                );
+                std::vector<int64_t> lo, hi;
+                varlen::intervals(offsets(cu_q), offsets(cu_k), is_causal, lo, hi);
+                check_key_mask(op, key_mask, k);
+                bridge::count_math_attention(true);
+                std::vector<at::Tensor> dq, dk, dv;
+                const int64_t group = q.size(1) / k.size(1);
+                for (size_t i = 1; i < cu_q.size(); ++i) {
+                    const auto q0 = cu_q[i - 1], k0 = cu_k[i - 1];
+                    const auto nq = cu_q[i] - q0, nk = cu_k[i] - k0;
+                    if (nq == 0) {
+                        if (nk) {
+                            dk.push_back(at::zeros_like(k.narrow(0, k0, nk)));
+                            dv.push_back(at::zeros_like(v.narrow(0, k0, nk)));
+                        }
+                        continue;
+                    }
+                    auto seq = (
+                        sequence(q, k, v, q0, nq, k0, nk, is_causal, s, key_mask)
+                    );
+                    auto p = seq.scores(s).softmax(-1);
+                    auto dy = (
+                        grad.narrow(0, q0, nq).transpose(0, 1).unsqueeze(0).to(
+                            at::kFloat
+                        )
+                    );
+                    auto dp = at::matmul(dy, seq.v.to(at::kFloat).transpose(-2, -1));
+                    auto ds = at::_softmax_backward_data(dp, p, -1, at::kFloat) * s;
+                    auto pack = [&](at::Tensor t, bool grouped) {
+                        t = t.squeeze(0).transpose(0, 1);
+                        if (grouped && group > 1) {
+                            t = t.reshape({nk, k.size(1), group, t.size(2)}).sum(2);
+                        }
+                        return t.to(q.scalar_type());
+                    };
+                    dq.push_back(pack(at::matmul(ds, seq.k.to(at::kFloat)), false));
+                    dk.push_back(pack(
+                        at::matmul(ds.transpose(-2, -1), seq.q.to(at::kFloat)), true
+                    ));
+                    dv.push_back(pack(at::matmul(p.transpose(-2, -1), dy), true));
+                }
+                return {at::cat(dq, 0), at::cat(dk, 0), at::cat(dv, 0)};
+            }
             KTT_REQUIRE(
                 entry.stats != nullptr,
                 op,

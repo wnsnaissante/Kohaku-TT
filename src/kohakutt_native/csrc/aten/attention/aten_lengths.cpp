@@ -64,6 +64,19 @@ namespace ktt {
             return scale ? *scale : 1.0 / std::sqrt(static_cast<double>(q.size(3)));
         }
 
+        at::Tensor length_mask(
+            const at::Tensor& lengths, int64_t queries, int64_t keys, bool causal
+        ) {
+            auto col = at::arange(keys, lengths.options()).view({1, 1, 1, keys});
+            auto keep = col < lengths.clamp(1, keys).view({-1, 1, 1, 1});
+            if (causal) {
+                auto row = at::arange(queries, lengths.options())
+                               .view({1, 1, queries, 1});
+                keep = keep.logical_and(col <= row);
+            }
+            return keep;
+        }
+
         // softmax(q k^T scale) v, batch b's queries seeing its keys below lengths[b];
         // `stats`: keep the row statistics for _sdpa_lengths_backward.
         at::Tensor sdpa_lengths(
@@ -77,15 +90,22 @@ namespace ktt {
         ) {
             const char* op = "_sdpa_lengths";
             check(op, q, k, v, lengths);
-            auto r = bridge::sdpa_lengths(
-                dense(op, q),
-                dense(op, k),
-                dense(op, v),
-                dense(op, lengths),
-                is_causal,
-                scale_of(q, scale),
-                stats
-            );
+            auto sizes = to_vector(q.sizes());
+            sizes.back() = v.size(3);
+            bridge::TrainAttention r;
+            if (bridge::flash_attention_enabled()) {
+                r = bridge::sdpa_lengths(
+                    dense(op, q), dense(op, k), dense(op, v), dense(op, lengths),
+                    is_causal, scale_of(q, scale), stats
+                );
+            } else {
+                const auto bias = length_mask(lengths, q.size(2), k.size(2), is_causal);
+                auto y = at::scaled_dot_product_attention(
+                    q.detach(), k.detach(), v.detach(), bias, 0.0, false, scale,
+                    q.size(1) != k.size(1)
+                );
+                r.out = dense(op, y);
+            }
             if (stats) {
                 auto& table = stats_table();
                 std::erase_if(table, [](const auto& e) {
@@ -93,8 +113,6 @@ namespace ktt {
                 });
                 table[r.out.get()] = {r.out, r.stats};
             }
-            auto sizes = to_vector(q.sizes());
-            sizes.back() = v.size(3);
             return wrap_output(r.out, sizes, q.scalar_type());
         }
 
@@ -129,6 +147,15 @@ namespace ktt {
                 op,
                 "out is not an output of _sdpa_lengths with statistics"
             );
+            if (!it->second.stats || !bridge::flash_attention_enabled()) {
+                const auto bias = length_mask(lengths, q.size(2), k.size(2), is_causal);
+                auto [dq, dk, dv, dbias] =
+                    at::_scaled_dot_product_fused_attention_overrideable_backward(
+                        grad, q, k, v, bias, {true, true, true, false}, out,
+                        {}, {}, {}, q.size(2), k.size(2), 0.0, false, {}, {}, scale
+                    );
+                return {dq, dk, dv};
+            }
             const auto g = bridge::sdpa_lengths_backward(
                 dense(op, grad),
                 out_handle,

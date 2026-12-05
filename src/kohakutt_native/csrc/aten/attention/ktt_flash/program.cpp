@@ -891,7 +891,7 @@ namespace ktt::bridge::ktt_flash {
                 std::to_string(qs[3]) + " / " + std::to_string(vs[3]) + ", " +
                 std::to_string(program::cb_budget()) + " B free per core)";
         }
-        const auto grid = detail::device()->compute_with_storage_grid_size();
+        const auto grid = program::multicast_grid();
         if (!args_fit(s, r, grid.x * grid.y)) {
             return "its jobs exceed a core's runtime arguments";
         }
@@ -1160,7 +1160,7 @@ namespace ktt::bridge::ktt_flash {
             return program::launch(key, io, build, false, values);
         };
         return launch([&] {
-            const auto grid = detail::device()->compute_with_storage_grid_size();
+            const auto grid = program::multicast_grid();
             const uint32_t gx = grid.x, gy = grid.y;
             const auto [length, per_core] = choose_lanes(sp, r, gx, gy);
             TT_FATAL(
@@ -1519,7 +1519,7 @@ namespace ktt::bridge::ktt_flash {
         if (r == 0) {
             return "its circular buffers do not fit L1";
         }
-        const auto grid = detail::device()->compute_with_storage_grid_size();
+        const auto grid = program::multicast_grid();
         if (!args_fit(s, r, grid.x * grid.y)) {
             return "its jobs exceed a core's runtime arguments";
         }
@@ -1560,7 +1560,7 @@ namespace ktt::bridge::ktt_flash {
         const bool ragged = q.logical_shape()[2] % 32 != 0 ||
             k.logical_shape()[2] % 32 != 0;
         const Dims s = dims_of(q, k, v, std::nullopt, causal, true, lengths);
-        const auto grid = detail::device()->compute_with_storage_grid_size();
+        const auto grid = program::multicast_grid();
         const uint32_t cores = grid.x * grid.y;
         const uint32_t rf = blocks(s).first;
         if (rf == 0 || !args_fit(s, rf, cores)) {
@@ -1697,7 +1697,7 @@ namespace ktt::bridge::ktt_flash {
         key_q.add(key_rows).add(lengths != nullptr);
         dq = program::launch(key_q, io_q, [&] {
             namespace c = bw::dq;
-            const auto grid = detail::device()->compute_with_storage_grid_size();
+            const auto grid = program::multicast_grid();
             const uint32_t gx = grid.x, gy = grid.y;
             const auto [length, per_core] = choose_lanes(s, r, gx, gy);
             TT_FATAL(
@@ -1851,7 +1851,7 @@ namespace ktt::bridge::ktt_flash {
         io_kv.push_back(dv);
         dv = program::launch(key_kv, io_kv, [&] {
             namespace c = bw::dkv;
-            const auto grid = detail::device()->compute_with_storage_grid_size();
+            const auto grid = program::multicast_grid();
             const uint32_t gx = grid.x, gy = grid.y;
             const auto [length, per_core] = choose_kv_lanes(s, rk, gx, gy);
             TT_FATAL(
@@ -2281,7 +2281,7 @@ namespace ktt::bridge::ktt_flash {
         io.push_back(out);
         const ttnn::Tensor& stats_t = with_stats ? *stats : out;
         return program::launch_fresh(key, io, [&] {
-            const auto grid = detail::device()->compute_with_storage_grid_size();
+            const auto grid = program::multicast_grid();
             const uint32_t gx = grid.x, gy = grid.y;
             const auto [length, per_core] = choose_varlen_lanes(s, rows, r, gx, gy);
             if (per_core.empty()) {
@@ -2756,7 +2756,7 @@ namespace ktt::bridge::ktt_flash {
         io_q.push_back(dq);
         dq = program::launch_fresh(key_q, io_q, [&] {
             namespace c = bw::dq;
-            const auto grid = detail::device()->compute_with_storage_grid_size();
+            const auto grid = program::multicast_grid();
             const uint32_t gx = grid.x, gy = grid.y;
             const auto [length, per_core] = choose_varlen_lanes(s, rows, r, gx, gy);
             if (per_core.empty()) {
@@ -2905,7 +2905,7 @@ namespace ktt::bridge::ktt_flash {
         io_kv.push_back(dv);
         dv = program::launch_fresh(key_kv, io_kv, [&] {
             namespace c = bw::dkv;
-            const auto grid = detail::device()->compute_with_storage_grid_size();
+            const auto grid = program::multicast_grid();
             const uint32_t gx = grid.x, gy = grid.y;
             const auto [length, per_core] = choose_kv_varlen_lanes(
                 s, key_rows, rk, gx, gy

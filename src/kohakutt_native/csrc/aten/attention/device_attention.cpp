@@ -15,6 +15,7 @@
 
 #include "aten/attention/ktt_attention/program.hpp"
 #include "aten/attention/ktt_flash/program.hpp"
+#include "core/device/device.hpp"
 #include "core/device/handle.hpp"
 #include "core/device/program.hpp"
 #include "core/device/numerics.hpp"
@@ -60,8 +61,24 @@ namespace ktt::bridge {
         // bf16 attention ktt_flash supports runs on it unless KTT_FLASH=0 or
         // KTT_CUSTOM_KERNELS=0; read once per call on the calling thread.
         bool flash_enabled() {
+            if (detail::is_wormhole()) {
+                // ktt_flash's SFPU kernels use Blackhole instructions.
+                const char* wh = std::getenv("KTT_FLASH_WH");
+                if (!wh || std::string_view(wh) != "1") {
+                    return false;
+                }
+            }
             const char* v = std::getenv("KTT_FLASH");
-            return !(v && std::string(v) == "0") && program::own_kernels_enabled();
+            return !(v && std::string_view(v) == "0") && program::own_kernels_enabled();
+        }
+
+        void require_flash(const char* name) {
+            if (!flash_enabled()) {
+                throw std::invalid_argument(
+                    std::string("kohakutt_native: ") + name +
+                    " requires enabled ktt_flash kernels"
+                );
+            }
         }
 
         // True with KTT_FLASH_BWD_ORIENT=kq (read per call): ktt_flash's backward takes
@@ -219,7 +236,10 @@ namespace ktt::bridge {
             const bool bfp8 = mode == numerics::Attention::CenteredBfp8;
             if (kernels & kAttentionFlash) {
                 if (!flash) {
-                    refuse("flash", "turned off (KTT_FLASH=0 or KTT_CUSTOM_KERNELS=0)");
+                    refuse(
+                        "flash",
+                        "disabled for this architecture or by the kernel settings"
+                    );
                 } else if (bfp8) {
                     refuse("flash", "the centered_bfp8 attention numerics");
                 } else if (
@@ -510,9 +530,12 @@ namespace ktt::bridge {
     ) {
         const auto n = numerics::effective();
         // Asked once per shapes, dtypes, mask, causal and scope, then cached.
-        using Key = std::
-            tuple<std::vector<std::vector<int64_t>>, std::vector<int>, bool, int, int>;
-        Key key{{q->shape, k->shape, v->shape}, {}, is_causal, 0, n.kernels};
+        using Key = std::tuple<
+            std::vector<std::vector<int64_t>>, std::vector<int>, bool, int, int, int64_t>;
+        Key key{
+            {q->shape, k->shape, v->shape}, {}, is_causal, 0, n.kernels,
+            detail::generation()
+        };
         for (const auto* h : {&q, &k, &v, &mask}) {
             std::get<1>(key).push_back(*h ? static_cast<int>((*h)->dtype) : -1);
         }
@@ -581,11 +604,14 @@ namespace ktt::bridge {
             std::vector<int64_t>,
             std::vector<int64_t>,
             bool,
-            bool>;
+            bool,
+            int64_t>;
         static auto* cache = new std::map<Key, bool>();
         static auto* mutex = new std::mutex();
-        const bool flash = flash_given ? *flash_given : flash_enabled();
-        const Key key{q->shape, k->shape, v->shape, is_causal, flash};
+        const bool flash = flash_given.value_or(true) && flash_enabled();
+        const Key key{
+            q->shape, k->shape, v->shape, is_causal, flash, detail::generation()
+        };
         {
             std::lock_guard lock(*mutex);
             if (const auto it = cache->find(key); it != cache->end()) {
@@ -621,7 +647,7 @@ namespace ktt::bridge {
         };
         detail::counters().ops++;
         const auto n = numerics::effective();
-        const bool flash = flash_given ? *flash_given : flash_enabled();
+        const bool flash = flash_given.value_or(true) && flash_enabled();
         detail::submit([out, q, k, v, is_causal, n, flash] {
             auto& counters = detail::counters();
             if ((n.kernels & kAttentionFlash) && flash &&
@@ -693,6 +719,7 @@ namespace ktt::bridge {
         bool stats,
         const HandlePtr& key_mask
     ) {
+        require_flash("sdpa_varlen");
         auto rows = ktt_flash::varlen::plan(cu_q, cu_k, is_causal, 0.0f).rows;
         const int64_t tq = q->shape[q->shape.size() - 2];
         const std::vector<int64_t> shape{tq, heads * (v->shape.back() / kv_heads)};
@@ -712,7 +739,6 @@ namespace ktt::bridge {
         detail::counters().attention_flash++;
         const auto h = static_cast<uint32_t>(heads),
                    hk = static_cast<uint32_t>(kv_heads);
-        const bool flash = flash_enabled();
         detail::submit([out,
                         q,
                         k,
@@ -724,10 +750,8 @@ namespace ktt::bridge {
                         rows = std::move(rows),
                         scale,
                         n,
-                        key_mask,
-                        flash] {
-            if (!flash ||
-                !ktt_flash::supports_varlen(q->tensor, k->tensor, v->tensor, h, hk)) {
+                        key_mask] {
+            if (!ktt_flash::supports_varlen(q->tensor, k->tensor, v->tensor, h, hk)) {
                 throw std::runtime_error(
                     "kohakutt_native: sdpa_varlen needs ktt_flash (bf16 q / k / v, "
                     "head dims "
@@ -789,9 +813,10 @@ namespace ktt::bridge {
             return false;
         }
         using Key = std::
-            tuple<std::vector<std::vector<int64_t>>, std::vector<int>, int>;
+            tuple<std::vector<std::vector<int64_t>>, std::vector<int>, int, int64_t>;
         Key key{
-            {q->shape, k->shape, v->shape}, {}, is_causal * 4 + backward * 2 + lengths
+            {q->shape, k->shape, v->shape}, {}, is_causal * 4 + backward * 2 + lengths,
+            detail::generation()
         };
         // An unmasked forward's answer does not depend on Sk (equal in K and V): one
         // entry for every KV length (a decode's growing cache).
@@ -842,6 +867,7 @@ namespace ktt::bridge {
         double scale,
         bool stats
     ) {
+        require_flash("sdpa_lengths");
         auto shape = q->shape;
         shape.back() = v->shape.back();
         auto stats_shape = q->shape;
@@ -859,9 +885,8 @@ namespace ktt::bridge {
         }
         detail::counters().ops++;
         detail::counters().attention_flash++;
-        const bool flash = flash_enabled();
-        detail::submit([out, q, k, v, lengths, is_causal, scale, n, flash] {
-            const bool fits = flash &&
+        detail::submit([out, q, k, v, lengths, is_causal, scale, n] {
+            const bool fits =
                 (out.stats ? ktt_flash::supports_backward(
                                  q->tensor, k->tensor, v->tensor, is_causal, true
                              )
@@ -917,6 +942,7 @@ namespace ktt::bridge {
         bool is_causal,
         double scale
     ) {
+        require_flash("sdpa_lengths_backward");
         std::vector<HandlePtr> grads{
             detail::make_handle(q->shape, q->dtype),
             detail::make_handle(k->shape, k->dtype),
@@ -977,6 +1003,7 @@ namespace ktt::bridge {
         double scale,
         const HandlePtr& key_mask
     ) {
+        require_flash("sdpa_varlen_backward");
         auto rows = ktt_flash::varlen::plan(cu_q, cu_k, is_causal, 0.0f).rows;
         auto key_rows = ktt_flash::varlen::key_plan(cu_q, cu_k, is_causal, 0.0f).rows;
         std::vector<HandlePtr> grads{
@@ -1041,6 +1068,7 @@ namespace ktt::bridge {
         bool is_causal,
         int64_t row
     ) {
+        require_flash("debug_flash_dump");
         const int64_t sqt = (q->shape[2] + 31) / 32, skt = (k->shape[2] + 31) / 32;
         const int64_t last = is_causal ? std::min(row % sqt, skt - 1) : skt - 1;
         const int64_t pages = (last + 3) / 3 * (8 + v->shape.back() / 32 + 1);
@@ -1125,12 +1153,14 @@ namespace ktt::bridge {
             std::vector<std::vector<int64_t>>,
             std::array<std::array<uint32_t, 4>, 3>,
             std::array<uint32_t, 3>,
-            bool>;
+            bool,
+            int64_t>;
         Key key{
             {q.base->shape, k.base->shape, v.base->shape},
             {p.q, p.k, p.v},
             p.cols,
-            is_causal
+            is_causal,
+            detail::generation()
         };
         static auto* cache = new std::map<Key, bool>();
         static auto* mutex = new std::mutex();
@@ -1221,12 +1251,23 @@ namespace ktt::bridge {
         };
         detail::counters().ops++;
         const auto n = numerics::effective();
+        const bool flash = flash_enabled();
         const bool key_rows = flash_backward_key_rows();
-        detail::submit([grads, grad, out, q, k, v, stats, is_causal, n, key_rows] {
+        detail::submit([grads,
+                        grad,
+                        out,
+                        q,
+                        k,
+                        v,
+                        stats,
+                        is_causal,
+                        n,
+                        key_rows,
+                        flash] {
             const auto bf16 = tt::tt_metal::DataType::BFLOAT16;
             const auto tile = tt::tt_metal::Layout::TILE;
             // The forward's route decides: flash statistics take flash's backward.
-            if (is_flash_stats(stats) && grad->tensor.dtype() == bf16 &&
+            if (flash && is_flash_stats(stats) && grad->tensor.dtype() == bf16 &&
                 grad->tensor.layout() == tile && out->tensor.dtype() == bf16 &&
                 out->tensor.layout() == tile &&
                 ktt_flash::supports_backward(
