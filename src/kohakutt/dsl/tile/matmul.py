@@ -6,8 +6,26 @@ run on the registers before the pack. Design and lowering to a km.Program.
 from dataclasses import dataclass, field
 
 import kohakutt.dsl.metal as km
-from kohakutt.dsl.tile.ir import F32, Int, fail
-from kohakutt.dsl.tile.plan import Leaf, Operand, _Compiler
+from kohakutt.dsl.tile.ir import (
+    F32,
+    Grid,
+    Int,
+    KernelIR,
+    Store,
+    TensorParam,
+    View,
+    fail,
+)
+from kohakutt.dsl.tile.lower import Values, _Lowering, _Units
+from kohakutt.dsl.tile.plan import (
+    CORE_READ_RATE,
+    TILE_BYTES,
+    Leaf,
+    Operand,
+    _Compiler,
+    design,
+)
+from kohakutt.dsl.tile.shared import check_shared, shared_reads
 
 # Most inner (K) tiles per push of a.
 CHUNK = 32
@@ -160,8 +178,6 @@ def design_matmul(ir, dest=None):
     out.stores = [(store, None)]
     out.share = w_node.attrs.get("share")
     if out.share is not None or (av is not None and a_node.attrs.get("share")):
-        from kohakutt.dsl.tile.shared import check_shared
-
         check_shared(out)
     return out
 
@@ -169,9 +185,6 @@ def design_matmul(ir, dest=None):
 def _prologue(ir, h, w_node, line):
     """The row design computing row block `h` (the matmul's left operand) for each
     unit i: a row kernel whose store is a buffer of the program."""
-    from kohakutt.dsl.tile.ir import Grid, KernelIR, Store, TensorParam, View
-    from kohakutt.dsl.tile.plan import design
-
     dtype = w_node.attrs["view"].tensor.dtype
     if h.kind != "cast" or h.attrs["dtype"] != dtype:
         fail(
@@ -222,8 +235,6 @@ def lower_matmul(d, machine):
     """(km.Program, Values) of matmul design `d` on `machine`, in the layout of the
     backend's matmul program: column groups of `nt` tiles, a core holding its group's
     block of w and summing one output row tile at a time in the registers."""
-    from kohakutt.dsl.tile.lower import Values, _Lowering, _Units
-
     ir, nt, pro = d.ir, d.nt, d.prologue
     p = km.Program(ir.name, machine)
     v = Values(p)
@@ -367,8 +378,8 @@ def lower_matmul(d, machine):
     return p, v
 
 
-# Matrix-unit rate of one core at HiFi2 (docs/concepts/hardware.md), FLOP per second.
-MATRIX_RATE = 2.76e12
+# Matrix-unit throughput of one core at HiFi2 (docs/concepts/hardware.md).
+MATRIX_FLOP_PER_CYCLE = 2048
 
 
 @dataclass
@@ -386,13 +397,14 @@ class MatmulPlan:
 
     def bounds(self):
         """{name: seconds} of each lower bound on the kernel's time."""
-        from kohakutt.dsl.tile.plan import CORE_READ_RATE, DRAM_RATE
-
+        machine = self.program.machine if self.program is not None else km.P150A
         per_core = self.read / self.cores
+        matrix_rate = MATRIX_FLOP_PER_CYCLE * machine.clock_hz
         return {
-            "DRAM (512 GB/s)": (self.read + self.written) / DRAM_RATE,
+            f"DRAM ({machine.dram_bw_bps / 1e9:g} GB/s)": (self.read + self.written)
+            / machine.dram_bw_bps,
             "per-core reads (estimate)": per_core / CORE_READ_RATE,
-            "matrix unit (HiFi2)": self.flops / (self.cores * MATRIX_RATE),
+            "matrix unit (HiFi2)": self.flops / (self.cores * matrix_rate),
         }
 
     def report(self):
@@ -472,15 +484,11 @@ class MatmulPlan:
 
 def matmul_plan(d, program, runtime, env):
     """The MatmulPlan of one call with launch values `runtime` and sizes `env`."""
-    from kohakutt.dsl.tile.plan import TILE_BYTES
-
     store, _ = d.stores[0]
     mt, kt = d.ir.grid.count.eval(env), d.ir.loop.count.eval(env)
     ntot = _row_tiles(store.view).eval(env)
     sizes = program.sizes(runtime)
     if d.share:
-        from kohakutt.dsl.tile.shared import shared_reads
-
         cores = program.machine.cores
         read, written = shared_reads(d, runtime, env, program.machine.cols, cores)
         flops = 2 * mt * ntot * kt * 32**3

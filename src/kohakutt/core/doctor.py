@@ -10,8 +10,6 @@ import sys
 from pathlib import Path
 
 TT_VENDOR = "0x1e52"
-# PCIe link each card should train to on this host (Gen4 x8 per card, bifurcated slot).
-EXPECTED_LINK = os.environ.get("KTT_EXPECT_PCIE", "16.0 GT/s PCIe x8")
 
 
 def find_tt_smi():
@@ -62,12 +60,18 @@ def pcie_links(root="/sys/bus/pci/devices"):
     for dev in sorted(Path(root).iterdir()):
         if _read(dev / "vendor") != TT_VENDOR:
             continue
-        links[dev.name] = {
+        link = {
             "speed": _read(dev / "current_link_speed"),
             "width": _read(dev / "current_link_width"),
             "max_speed": _read(dev / "max_link_speed"),
             "max_width": _read(dev / "max_link_width"),
         }
+        upstream = dev.resolve().parent
+        for attr in ("speed", "width"):
+            maximum = _read(upstream / f"max_link_{attr}")
+            if maximum is not None:
+                link[f"upstream_max_{attr}"] = maximum
+        links[dev.name] = link
     return links
 
 
@@ -104,9 +108,13 @@ def _card(index, dev, links):
     telem = dev.get("telemetry", {})
     smbus = dev.get("smbus_telem", {})
     fw = dev.get("firmwares", {})
+    limits = dev.get("limits", {})
     bus = board.get("bus_id")
     link = links.get(bus, {})
-    tensix_cols = bin(int(smbus.get("ENABLED_TENSIX_COL") or "0", 16)).count("1")
+    tensix_columns = None
+    if "ENABLED_TENSIX_COL" in smbus:
+        tensix_columns = int(smbus["ENABLED_TENSIX_COL"] or "0", 16).bit_count()
+    temp_limit = _num(limits.get("thm_limit"))
 
     card = {
         "index": index,
@@ -122,30 +130,28 @@ def _card(index, dev, links):
         },
         "pcie": link,
         "aiclk_mhz": _num(telem.get("aiclk")),
-        "aiclk_max_mhz": _num(dev.get("limits", {}).get("asic_fmax")),
+        "aiclk_max_mhz": _num(limits.get("asic_fmax")),
         "power_w": _num(telem.get("power")),
         "current_a": _num(telem.get("current")),
         "vcore_v": _num(telem.get("voltage")),
         "asic_temp_c": _num(telem.get("asic_temperature")),
         "fan_rpm": _num(telem.get("fan_speed")),
-        "tdp_limit_w": _num(dev.get("limits", {}).get("tdp_limit")),
-        "tensix_columns": tensix_cols,
+        "tdp_limit_w": _num(limits.get("tdp_limit")),
+        "tensix_columns": tensix_columns,
         "dram_ok": board.get("dram_status"),
         "dram_speed": board.get("dram_speed"),
         "warnings": [],
     }
 
     # Warnings: link below the expected training, DRAM down, hot ASIC.
-    if link and f"{link['speed']} x{link['width']}" != _expected(EXPECTED_LINK):
-        card["warnings"].append(
-            f"PCIe {link['speed']} x{link['width']} (expected {EXPECTED_LINK}); "
-            "retrain manually after a reset"
-        )
-    if not link:
-        card["warnings"].append("no sysfs PCIe link found for this bus id")
+    link_warning = _pcie_warning(link)
+    if link_warning:
+        card["warnings"].append(link_warning)
     if board.get("dram_status") is False:
         card["warnings"].append("DRAM training failed")
-    if (card["asic_temp_c"] or 0) > 85:
+    if card["asic_temp_c"] is not None and card["asic_temp_c"] > (
+        85.0 if temp_limit is None else temp_limit
+    ):
         card["warnings"].append(f"ASIC at {card['asic_temp_c']} C")
     return card
 
@@ -163,21 +169,51 @@ def format_report(report):
     ]
     for c in report["cards"]:
         link = c["pcie"]
+        columns = c["tensix_columns"]
         lines.append(
             f"card {c['index']}  {c['board_type']} {c['bus_id']}"
             f"  fw {c['firmware']['bundle']}"
             f"  pcie {link.get('speed')} x{link.get('width')}"
             f"  aiclk {c['aiclk_mhz']}/{c['aiclk_max_mhz']} MHz  {c['power_w']} W"
-            f"  {c['asic_temp_c']} C  tensix cols {c['tensix_columns']}"
+            f"  {c['asic_temp_c']} C"
+            + (f"  tensix cols {columns}" if columns is not None else "")
         )
     lines += [f"warning: {w}" for w in report["warnings"]] or ["no warnings"]
     return "\n".join(lines)
 
 
-def _expected(text):
-    """'16.0 GT/s PCIe x8' -> '16.0 GT/s PCIe x8' as speed + width string."""
-    speed, _, width = text.rpartition(" x")
-    return f"{speed} x{width}"
+def _pcie_warning(link):
+    if not link:
+        return "no sysfs PCIe link found for this bus id"
+    speed, width = link.get("speed"), link.get("width")
+    current = f"{speed} x{width}"
+    expected = os.environ.get("KTT_EXPECT_PCIE")
+    if expected is not None:
+        degraded = current != expected
+    else:
+        max_speed, max_speed_value = _link_max(link, "speed", _pcie_speed)
+        max_width, max_width_value = _link_max(link, "width", _num)
+        speed_value, width_value = _pcie_speed(speed), _num(width)
+        if None in (speed_value, width_value, max_speed_value, max_width_value):
+            return "missing current or maximum sysfs PCIe link speed or width"
+        degraded = speed_value < max_speed_value or width_value < max_width_value
+        expected = f"{max_speed} x{max_width}"
+    if degraded:
+        return f"PCIe {current} (expected {expected}); retrain manually after a reset"
+    return None
+
+
+def _link_max(link, attr, parse):
+    """Use the smaller capability when both ends of the link are known."""
+    endpoint, upstream = link.get(f"max_{attr}"), link.get(f"upstream_max_{attr}")
+    limit, upstream_limit = parse(endpoint), parse(upstream)
+    if limit is not None and upstream_limit is not None and upstream_limit < limit:
+        return upstream, upstream_limit
+    return endpoint, limit
+
+
+def _pcie_speed(value):
+    return _num((value or "").partition(" ")[0])
 
 
 def _num(value):

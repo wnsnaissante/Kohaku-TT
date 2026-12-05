@@ -25,10 +25,8 @@ COST = {
     "relu": 2, "square": 1, "exp": 14, "exp2": 5, "sigmoid": 16, "silu": 17, "tanh": 16,
     "sqrt": 12, "rsqrt": 12, "recip": 8, "div": 9, "fill": 1, "reduce": 4,
 }  # fmt: skip
-# Hardware rates (docs/concepts/hardware.md): DRAM, one reading core, the clock.
-DRAM_RATE = 512e9  # nominal; 320-357 GB/s is measured on a P150A
+# Estimated bandwidth of one reading core (docs/concepts/hardware.md).
 CORE_READ_RATE = 28e9
-CLOCK = 1.35e9
 TILE_BYTES = {BF16: 2048, F32: 4096}
 
 
@@ -483,28 +481,13 @@ def _cats(node, found):
     return found
 
 
-def design(ir, dest=None):
-    """The Design of traced kernel class `ir`; `dest` "fp32" or "bf16" fixes the
+def design(ir, dest=None, nodes=None):
+    """The row or stream design of a traced kernel; `dest` "fp32" or "bf16" fixes the
     destination register format (None: fp32 when a reduction, an fp32 tensor or a
     cast to fp32 asks for it, else bf16)."""
     if ir.grid is None or not ir.stores:
         fail(f"{ir.name}: a kernel has a kd.grid loop with a kd.store in it")
-    if ir.accumulate is not None:
-        from kohakutt.dsl.tile.matmul import design_matmul
-
-        return design_matmul(ir, dest)
-    if ir.carries:
-        from kohakutt.dsl.tile.attention import design_attention
-
-        return design_attention(ir, dest)
-    nodes = ir.nodes()
-    from kohakutt.dsl.tile.columns import design_columns, wants_columns
-    from kohakutt.dsl.tile.flat import design_flat, wants_flat
-
-    if wants_flat(ir, nodes):
-        return design_flat(ir, dest)
-    if wants_columns(ir, nodes):
-        return design_columns(ir, dest)
+    nodes = ir.nodes() if nodes is None else nodes
     loads = [n for n in nodes if n.kind in ("load", "resident")]
     views = [n.attrs["view"] for n in loads] + [s.view for s in ir.stores]
     if ir.grid.cols is not None or any(v.kind not in ("tile", "row") for v in views):
@@ -680,13 +663,17 @@ class Plan:
 
     def bounds(self):
         """{name: seconds} of each lower bound on the kernel's time."""
+        machine = self.program.machine if self.program is not None else km.P150A
         per_core = math.ceil(self.units / self.cores) / max(1, self.units)
         if self.mode == "wide":
             per_core = 1 / max(1, self.cores)
         out = {
-            "DRAM (512 GB/s)": (self.bytes_read + self.bytes_written) / DRAM_RATE,
+            f"DRAM ({machine.dram_bw_bps / 1e9:g} GB/s)": (
+                self.bytes_read + self.bytes_written
+            )
+            / machine.dram_bw_bps,
             "per-core reads (estimate)": self.bytes_read * per_core / CORE_READ_RATE,
-            "vector unit (estimate)": self.vector_cycles * per_core / CLOCK,
+            "vector unit (estimate)": self.vector_cycles * per_core / machine.clock_hz,
         }
         return out
 

@@ -1,5 +1,5 @@
 """Achieved DRAM bandwidth of tt memory and vector ops (bytes read + written per call
-vs 512 GB/s), median of synchronized calls; one JSON line per op.
+vs the device peak), median of synchronized calls; one JSON line per op.
 Usage: python -m kohakutt.bench.perf.memops [--rows 8192] [--cols 4096]
 """
 
@@ -11,8 +11,7 @@ import time
 import torch
 
 import kohakutt
-
-DRAM_GBPS = 512.0
+from kohakutt.bench.perf import device_defaults
 
 
 def timed(fn, dev, calls):
@@ -79,9 +78,13 @@ def main():
     parser.add_argument("--rows", type=int, default=8192)
     parser.add_argument("--cols", type=int, default=4096)
     parser.add_argument("--calls", type=int, default=5)
+    parser.add_argument("--dram-gbps", type=float)
     args = parser.parse_args()
 
     dev = kohakutt.device(0)
+    hardware = device_defaults(dev)
+    if args.dram_gbps is not None:
+        hardware["dram_gbps"] = args.dram_gbps
     x = torch.randn(args.rows, args.cols).bfloat16().to(dev)
     y = torch.randn(args.rows, args.cols).bfloat16().to(dev)
     idx = torch.randperm(args.rows).to(dev)
@@ -91,16 +94,17 @@ def main():
             gbps = nbytes / seconds / 1e9
             record = {
                 "op": name,
+                **hardware,
                 "ms": round(seconds * 1e3, 3),
                 "GB/s": round(gbps, 1),
-                "of_peak": round(gbps / DRAM_GBPS, 3),
+                "of_peak": round(gbps / hardware["dram_gbps"], 3),
                 "tt_programs": None,
             }
             before = kohakutt.counters()["ops"]
             fn()
             record["tt_programs"] = kohakutt.counters()["ops"] - before
         except Exception as error:  # noqa: BLE001  (a failing case is reported)
-            record = {"op": name, "error": str(error).splitlines()[0][:160]}
+            record = {"op": name, **hardware, "error": str(error).splitlines()[0][:160]}
         print(json.dumps(record), flush=True)
 
 

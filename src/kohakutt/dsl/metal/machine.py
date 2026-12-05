@@ -2,6 +2,10 @@
 
 from dataclasses import dataclass
 
+import torch
+
+from kohakutt.device.info import compute_grid, device_profile
+
 # Core counts a program may be built for, in steps of at most 1.5x; "grid" is every
 # core.
 SIZE_CLASSES = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, "grid")
@@ -12,10 +16,38 @@ L1_BUDGET = 1362816 - 32 * 1024
 
 @dataclass(frozen=True)
 class Machine:
-    """One chip's Tensix grid as kernels see it: logical columns and rows."""
+    """One chip's logical Tensix grid, buffer budget and nominal rates."""
 
     cols: int = 11
     rows: int = 10
+    l1_budget: int = L1_BUDGET
+    clock_hz: float = 1.35e9
+    dram_bw_bps: float = 512e9
+
+    @classmethod
+    def from_device(cls, device=None):
+        """Read the open mesh's profile and current buffer budget in bytes per core."""
+        try:
+            profile = device_profile(device)
+        except ValueError:
+            if device is not None:
+                raise
+            return cls()
+        except AttributeError:  # A native build predating device_profile.
+            cols, rows = compute_grid(device)
+            profile = None
+        else:
+            cols, rows = profile.grid_x, profile.grid_y
+
+        defaults = N150S_WORKER if profile and profile.arch == "wormhole_b0" else P150A
+        budget = getattr(torch.ops.ktt, "cb_budget", None)
+        return cls(
+            cols,
+            rows,
+            int(budget()) if budget is not None else defaults.l1_budget,
+            (profile and profile.clock_hz) or defaults.clock_hz,
+            (profile and profile.dram_bw_bps) or defaults.dram_bw_bps,
+        )
 
     @property
     def cores(self):
@@ -36,6 +68,11 @@ class Machine:
     def core_list(self, count):
         """The first `count` cores, row-major, as (x, y)."""
         return [(i % self.cols, i // self.cols) for i in range(count)]
+
+
+P150A = Machine()
+N150S_WORKER = Machine(8, 8, 1499136 - 200 * 1024, 1.0e9, 288e9)
+N150S_ETH = Machine(8, 9, N150S_WORKER.l1_budget, 1.0e9, 288e9)
 
 
 def _inside(span, other):

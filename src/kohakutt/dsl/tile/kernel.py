@@ -9,10 +9,20 @@ import math
 import os
 import struct
 
+import torch
+
 import kohakutt.dsl.metal as km
+from kohakutt.dsl.metal.bridge import l1_bytes
 from kohakutt.dsl.metal.model import PAGE_CLASSES
 from kohakutt.dsl.tile import lower as lowering
 from kohakutt.dsl.tile import plan as planning
+from kohakutt.dsl.tile.attention import (
+    attention_plan,
+    design_attention,
+    lower_attention,
+)
+from kohakutt.dsl.tile.columns import design_columns, lower_columns, wants_columns
+from kohakutt.dsl.tile.flat import design_flat, lower_flat, run_length, wants_flat
 from kohakutt.dsl.tile.ir import (
     BF16,
     F32,
@@ -22,7 +32,8 @@ from kohakutt.dsl.tile.ir import (
     ValueParam,
     fail,
 )
-from kohakutt.dsl.tile.matmul import lower_matmul, matmul_plan
+from kohakutt.dsl.tile.matmul import design_matmul, lower_matmul, matmul_plan
+from kohakutt.dsl.tile.shared import lower_grid2d, lower_shared
 from kohakutt.dsl.tile.trace import (
     Auto,
     Out,
@@ -33,6 +44,7 @@ from kohakutt.dsl.tile.trace import (
     Tracer,
     _Typed,
 )
+from kohakutt.dsl.tile.wide import check_wide, check_wide_columns, groups_of, lower_wide
 
 TORCH_DTYPES = {"bfloat16": BF16, "float32": F32}
 # The torch op's value of a static left to its kd.auto candidates.
@@ -66,8 +78,6 @@ def _fp32_bits(value):
 
 def _recip_bits(value):
     """The fp32 bits of 1 / value, divided in fp32 as torch would."""
-    import torch
-
     one = torch.tensor(1.0, dtype=torch.float32)
     q = one / torch.tensor(float(value), dtype=torch.float32)
     return _fp32_bits(q.item())
@@ -152,7 +162,7 @@ class Kernel:
         for pick in itertools.product(*(statics[n].candidates for n in autos)):
             chosen = {**statics, **dict(zip(autos, pick))}
             try:
-                design = planning.design(self._trace(dtypes, chosen), self.dest)
+                design = _design(self._trace(dtypes, chosen), self.dest)
                 variants = self._build(design, machine)
             except (km.VerifyError, PlanError) as e:
                 error = error or e
@@ -163,8 +173,6 @@ class Kernel:
 
     def _build(self, design, machine):
         if design.form == "attention":
-            from kohakutt.dsl.tile.attention import lower_attention
-
             program, values = lower_attention(design, machine)
             # Sized by the head dim; a call checks its own sizes against L1.
             km.verify(program)
@@ -175,8 +183,6 @@ class Kernel:
             return [variant]
         if design.form == "matmul":
             if design.share:
-                from kohakutt.dsl.tile.shared import lower_grid2d, lower_shared
-
                 both = design.a.node.attrs.get("share") == "row"
                 lower = lower_grid2d if both else lower_shared
                 program, values = lower(design, machine)
@@ -184,7 +190,7 @@ class Kernel:
                 km.verify(program)
             else:
                 program, values = lower_matmul(design, machine)
-                km.verify(program, l1_budget=km.L1_BUDGET)
+                km.verify(program, l1_budget=machine.l1_budget)
             variant = _Variant(
                 len(self._variants), design, program, values, "matmul", 1, 0
             )
@@ -194,14 +200,12 @@ class Kernel:
         rows = design.form in ("row", "columns", "flat")
         lower = lowering.lower
         if design.form == "flat":
-            from kohakutt.dsl.tile.flat import lower_flat
 
             def lower(design, machine, block, mode, depth, limit):
                 return lower_flat(design, machine, limit)
 
             held, modes = True, [("hold", 1)]
         if design.form == "columns":
-            from kohakutt.dsl.tile.columns import lower_columns
 
             def lower(design, machine, block, mode, depth, limit):
                 return lower_columns(design, machine, mode, depth, limit)
@@ -213,13 +217,11 @@ class Kernel:
             modes = modes[:2]
         out = []
         for g in _splits(design):
-            from kohakutt.dsl.tile.wide import lower_wide
-
             # Rows split over core groups of g; a call takes the cheapest that fits.
             for limit in reversed([c for c in PAGE_CLASSES if c <= planning.SEG_LIMIT]):
                 program, values = lower_wide(design, machine, limit, g)
-                if program.footprint() <= km.L1_BUDGET:
-                    km.verify(program, l1_budget=km.L1_BUDGET)
+                if program.footprint() <= machine.l1_budget:
+                    km.verify(program, l1_budget=machine.l1_budget)
                     variant = _Variant(
                         len(self._variants), design, program, values, "wide", 1, limit
                     )
@@ -238,7 +240,7 @@ class Kernel:
                 if design.form == "flat":
                     # Per-channel runs are sized apart; a call checks its own sizes.
                     least = {n: s.choices[0] for n, s in program.sized_values.items()}
-                    if program.footprint({**least, "seg": limit}) <= km.L1_BUDGET:
+                    if program.footprint({**least, "seg": limit}) <= machine.l1_budget:
                         km.verify(program)
                         ident = len(self._variants)
                         variant = _Variant(
@@ -248,8 +250,8 @@ class Kernel:
                         out.append(variant)
                         break
                     continue
-                if program.footprint() <= km.L1_BUDGET:
-                    km.verify(program, l1_budget=km.L1_BUDGET)
+                if program.footprint() <= machine.l1_budget:
+                    km.verify(program, l1_budget=machine.l1_budget)
                     ident = len(self._variants)
                     variant = _Variant(
                         ident, design, program, values, mode, depth, limit
@@ -284,7 +286,7 @@ class Kernel:
             fail(f"{self.name}: missing arguments {missing}")
         return bound, out_dtype
 
-    def _call(self, bound, out_dtype, machine, free=None):
+    def _call(self, bound, out_dtype, machine):
         """(variant, km.Call, env) of one call with bound arguments."""
         first = bound[self.inputs[0]]
         dtypes = {n: _format(bound[n]) for n in self.inputs}
@@ -320,7 +322,7 @@ class Kernel:
         env.update({v.name: bound[v.name] for v in self.values if v.kind == "int"})
         for check in design.checks:
             _check(check, env)
-        variant = self._pick(variants, env, free, machine.cores)
+        variant = self._pick(variants, env, machine.l1_budget, machine.cores)
         runtime = {name: int(e.eval(env)) for name, e in variant.values.host.items()}
         for name, fn in variant.values.extra.items():
             runtime[name] = int(fn(runtime, machine.cores))
@@ -338,8 +340,6 @@ class Kernel:
             name = torch_dtypes[dtypes[n]]
             if isinstance(torch_out, str):
                 return name
-            import torch
-
             return getattr(torch, name)
 
         call = km.Call(
@@ -350,15 +350,15 @@ class Kernel:
         )
         return variant, call, env
 
-    def _pick(self, variants, env, free, cores=0):
+    def _pick(self, variants, env, free, cores):
         if variants[0].mode == "attention":
             v = variants[0]
             host = {n: int(e.eval(env)) for n, e in v.values.host.items()}
             used = v.program.footprint(v.program.sizes(host))
-            if used > km.L1_BUDGET:
+            if used > free:
                 fail(
                     f"{self.name}: {used // 1024} KB of buffers per core at these "
-                    f"sizes, more than L1's {km.L1_BUDGET // 1024}: use fewer rows "
+                    f"sizes, more than L1's {free // 1024}: use fewer rows "
                     "or keys per block"
                 )
             return v
@@ -380,13 +380,10 @@ class Kernel:
             if fits and d.form == "flat":
                 host = {n: int(e.eval(env)) for n, e in v.values.host.items()}
                 used = v.program.footprint(v.program.sizes(host))
-                fits = used <= (
-                    km.L1_BUDGET if free is None else min(free, km.L1_BUDGET)
-                )
-                if fits:
+                if used <= free:
                     return v
                 continue
-            if not fits or (free is not None and _l1(v, tiles) > free):
+            if not fits or _l1(v, tiles) > free:
                 continue
             if FORCE_SPLIT is not None and v.group != FORCE_SPLIT:
                 continue
@@ -414,10 +411,6 @@ class Kernel:
     def _torch_op(self):
         if self._op is not None:
             return self._op
-        import torch
-
-        from kohakutt.dsl.metal.bridge import l1_free
-
         kinds = {"float": "float", "int": "int"}
         params = []
         for name in self.order:
@@ -448,9 +441,8 @@ class Kernel:
             for name, default in self.statics.items():
                 if bound[name] == AUTO and isinstance(default, Auto):
                     bound[name] = default
-            cols, rows = torch.ops.ktt.compute_grid()
             _, call, _ = self._call(
-                bound, dtypes[int(args[-1])], km.Machine(cols, rows), l1_free()
+                bound, dtypes[int(args[-1])], km.Machine.from_device()
             )
             return call
 
@@ -506,13 +498,26 @@ FORCE_SPLIT = (
 )
 
 
+def _design(ir, dest):
+    if ir.grid is None or not ir.stores:
+        fail(f"{ir.name}: a kernel has a kd.grid loop with a kd.store in it")
+    if ir.accumulate is not None:
+        return design_matmul(ir, dest)
+    if ir.carries:
+        return design_attention(ir, dest)
+    nodes = ir.nodes()
+    if wants_flat(ir, nodes):
+        return design_flat(ir, dest)
+    if wants_columns(ir, nodes):
+        return design_columns(ir, dest)
+    return planning.design(ir, dest, nodes)
+
+
 def row_cost(units, wt, cores, g, pages=1):
     """The busiest core's estimated time (us) for `units` rows of `wt` tiles on
     `cores` cores, each row split over groups of g cores (1: one core per row) that
     exchange `pages` pages per member and row: its tiles, the last row's tiles again
     (computed after their read), and the exchanges."""
-    from kohakutt.dsl.tile.wide import groups_of
-
     rows = -(-units // (max(1, cores) if g == 1 else groups_of(cores, g)))
     tiles = -(-wt // g)
     exchange = 0 if g == 1 else COST_PAGE * g * pages
@@ -533,8 +538,6 @@ def _pages(design):
 
 def _splits(design):
     """The group sizes to build split variants of `design` for."""
-    from kohakutt.dsl.tile.wide import check_wide, check_wide_columns
-
     named = design.ir.grid.group
     if design.form not in ("row", "columns") or named == 1:
         return ()
@@ -554,13 +557,11 @@ def _l1(variant, wt):
 
 
 def _machine(bound, inputs):
-    """The device's grid when the first input lives on a tt device, else 11 x 10."""
-    first = bound[inputs[0]]
-    if getattr(getattr(first, "device", None), "type", None) == "tt":
-        import torch
-
-        return km.Machine(*torch.ops.ktt.compute_grid())
-    return km.Machine()
+    """The live profile for tt inputs and the default machine for offline inputs."""
+    device = getattr(bound[inputs[0]], "device", None)
+    if getattr(device, "type", None) == "tt":
+        return km.Machine.from_device(device)
+    return km.P150A
 
 
 def _check(check, env):
@@ -599,8 +600,6 @@ def _plan(variant, call, env, machine):
     if d.form == "matmul":
         return matmul_plan(d, program, runtime, env)
     if d.form == "attention":
-        from kohakutt.dsl.tile.attention import attention_plan
-
         return attention_plan(d, program, runtime, env)
     units = d.ir.grid.count.eval(env)
     cores = program.core_count(runtime)
@@ -615,8 +614,6 @@ def _plan(variant, call, env, machine):
             groups = min(units, cores // variant.group)
             read += row * per * (groups if variant.mode == "wide" else cores)
         elif d.form == "flat":
-            from kohakutt.dsl.tile.flat import run_length
-
             read += units * run_length(op.view).eval(env) * per
         else:
             times = len(op.passes) if (op.row and not _held(variant, op)) else 1
@@ -650,13 +647,7 @@ def _plan(variant, call, env, machine):
         reduced = math.prod(_tiles(env[d.reduce["operand"].tensor.name]))
         cycles += units * planning.vector_cost(d.stat)
         cycles += reduced * 32 * planning.COST["reduce"]
-    from kohakutt.dsl.metal.bridge import l1_bytes, l1_free
-
     l1 = l1_bytes(program, sizes)
-    try:
-        free = l1_free()
-    except RuntimeError:
-        free = None
     plan = planning.Plan(
         d,
         env,
@@ -665,7 +656,7 @@ def _plan(variant, call, env, machine):
         d.ir.grid.block,
         variant.mode,
         l1,
-        free,
+        machine.l1_budget,
         read,
         written,
         cycles,

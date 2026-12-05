@@ -12,11 +12,11 @@ import time
 import torch
 
 import kohakutt
+from kohakutt.bench.perf import device_defaults
 
-# P150A peaks: bf16 FPU FLOP / cycle / core at LoFi, fidelity passes.
+# bf16 FPU FLOP / cycle / core at LoFi, fidelity passes.
 FLOP_PER_CYCLE_LOFI = 4096
 PHASES = {"LoFi": 1, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}
-DRAM_GBPS = 512.0
 
 
 def timed(fn, dev, calls):
@@ -52,7 +52,7 @@ def matmul_rows(dev, sizes, peak_tflops, calls):
     return rows
 
 
-def stream_rows(dev, elements, calls):
+def stream_rows(dev, elements, calls, dram_gbps):
     """{op: [GB/s, fraction of DRAM peak, Gelem/s]} for memory-bound streams."""
     # Tile-aligned 2-D tensors: a 1-D [n] tensor is stored [1, n], padded to 32 rows.
     shape = (elements // 4096, 4096)
@@ -77,7 +77,7 @@ def stream_rows(dev, elements, calls):
         gbps = nbytes / seconds / 1e9
         rows[name] = [
             round(gbps, 1),
-            round(gbps / DRAM_GBPS, 3),
+            round(gbps / dram_gbps, 3),
             round(elements / seconds / 1e9, 2),
         ]
     return rows
@@ -91,25 +91,36 @@ def main():
     )
     parser.add_argument("--elements", type=int, default=64 << 20)
     parser.add_argument("--calls", type=int, default=10)
-    parser.add_argument("--clock-ghz", type=float, default=1.35)
+    parser.add_argument("--clock-ghz", type=float)
+    parser.add_argument("--dram-gbps", type=float)
     args = parser.parse_args()
 
     dev = kohakutt.device(0)
     cols, rows = kohakutt.compute_grid(dev)
-    cores = cols * rows
+    hardware = device_defaults(dev)
+    if args.clock_ghz is not None:
+        hardware["clock_ghz"] = args.clock_ghz
+    if args.dram_gbps is not None:
+        hardware["dram_gbps"] = args.dram_gbps
+    dram_gbps = hardware["dram_gbps"]
     fidelity = os.environ.get("KTT_MATMUL_FIDELITY", "HiFi4")
-    peak = FLOP_PER_CYCLE_LOFI * cores * args.clock_ghz * 1e9 / PHASES[fidelity] / 1e12
+    peak = (
+        FLOP_PER_CYCLE_LOFI
+        * hardware["cores"]
+        * hardware["clock_ghz"]
+        / PHASES[fidelity]
+        / 1e3
+    )
     record = {
         "grid": [cols, rows],
-        "cores": cores,
-        "clock_ghz": args.clock_ghz,
+        **hardware,
         "fidelity": fidelity,
         "peak_tflops": round(peak, 1),
         "matmul [n, ms, TFLOPS, of peak]": matmul_rows(
             dev, args.sizes, peak, args.calls
         ),
-        "streams {op: [GB/s, of 512 GB/s, Gelem/s]}": stream_rows(
-            dev, args.elements, args.calls
+        f"streams {{op: [GB/s, of {dram_gbps:g} GB/s, Gelem/s]}}": stream_rows(
+            dev, args.elements, args.calls, dram_gbps
         ),
     }
     print(json.dumps(record, indent=1))

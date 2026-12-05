@@ -1,8 +1,8 @@
 """Hardware utilization per op class on one chip, on Kohaku-TT or on raw TT-NN (the
 baseline: same ops, no torch / kohakutt layers). Compute-bound matmuls report TFLOPS vs
 the FPU peak at the measured AICLK; bandwidth-bound matmuls (decode shapes), vector and
-memory ops report GB/s vs 512 GB/s DRAM; "launch" reports the per-program cost of a
-stream of tiny ops. One JSON line per case. Run as a file (the TT-NN venv has no
+memory ops report GB/s vs the device's DRAM peak. "Launch" reports the per-program cost
+of a stream of tiny ops. One JSON line per case. Run as a file (the TT-NN venv has no
 kohakutt): python src/kohakutt/bench/perf/utilization.py --stack kohakutt|ttnn
 """
 
@@ -14,8 +14,21 @@ import threading
 import time
 
 import torch
+import torch.nn.functional as F
 
-DRAM_GBPS = 512.0
+try:
+    import kohakutt
+    from kohakutt.bench.perf import device_defaults
+except ModuleNotFoundError as error:
+    if error.name != "kohakutt":
+        raise
+    kohakutt = device_defaults = None
+
+try:
+    import ttnn
+except ImportError:
+    ttnn = None
+
 # bf16 FPU FLOP / cycle / core at LoFi; fidelity = passes per multiply.
 FLOP_PER_CYCLE_LOFI = 4096
 PASSES = {"LoFi": 1, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}
@@ -101,12 +114,9 @@ LAUNCH = [
 
 
 def kohakutt_stack():
-    """(ops {name: fn}, sync, programs) on Kohaku-TT device 0."""
-    # Optional dependency: Kohaku-TT itself (this repo's venv).
-    import torch.nn.functional as F
-
-    import kohakutt
-
+    """(ops {name: fn}, sync, programs, hardware) on Kohaku-TT device 0."""
+    if kohakutt is None:
+        raise RuntimeError("--stack kohakutt needs the kohakutt package")
     dev = kohakutt.device(0)
 
     def sync():
@@ -167,14 +177,13 @@ def kohakutt_stack():
     def programs():
         return kohakutt.counters()["ops"]
 
-    return make, sync, programs
+    return make, sync, programs, device_defaults(dev)
 
 
 def ttnn_stack():
-    """(ops {name: fn}, sync, programs) on raw TT-NN device 0, same configs as ours."""
-    # Optional dependency: TT-NN's Python package (the ttsrc venv).
-    import ttnn
-
+    """(ops {name: fn}, sync, programs, hardware) on raw TT-NN device 0."""
+    if ttnn is None:
+        raise RuntimeError("--stack ttnn needs the ttnn package")
     dev = ttnn.open_device(device_id=0)
     hifi4 = ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -251,7 +260,8 @@ def ttnn_stack():
     def programs():
         return None
 
-    return make, sync, programs
+    hardware = {"arch": "p150a", "cores": 110, "clock_ghz": 1.35, "dram_gbps": 512.0}
+    return make, sync, programs, hardware
 
 
 def measure(fn, sync, calls):
@@ -290,15 +300,21 @@ def main():
     parser.add_argument("--elements", type=int, default=32 << 20)
     parser.add_argument("--dims", type=int, nargs="+", default=[1024, 2048, 4096, 8192])
     parser.add_argument("--calls", type=int, default=10)
-    parser.add_argument("--cores", type=int, default=110)
+    parser.add_argument("--cores", type=int)
+    parser.add_argument("--clock-ghz", type=float)
+    parser.add_argument("--dram-gbps", type=float)
     args = parser.parse_args()
 
-    make, sync, programs = (
+    make, sync, programs, hardware = (
         kohakutt_stack() if args.stack == "kohakutt" else ttnn_stack()
     )
+    for key in ("cores", "clock_ghz", "dram_gbps"):
+        value = getattr(args, key)
+        if value is not None:
+            hardware[key] = value
     ops = make(args.elements, args.dims)
     for cls, name, work, kind in cases(args.elements, args.dims):
-        record = {"stack": args.stack, "class": cls, "op": name}
+        record = {"stack": args.stack, "class": cls, "op": name, **hardware}
         try:
             fn = ops[name]
             if kind == "launch":
@@ -308,8 +324,16 @@ def main():
                 seconds, mhz = measure(fn, sync, args.calls)
                 record.update(ms=round(seconds * 1e3, 3), aiclk_mhz=mhz)
                 if kind == "flops":
-                    clock = (mhz or 1350) * 1e6
-                    peak = FLOP_PER_CYCLE_LOFI * args.cores * clock / PASSES[FIDELITY]
+                    clock_ghz = hardware["clock_ghz"]
+                    if args.clock_ghz is None and mhz:
+                        clock_ghz = mhz / 1e3
+                    peak = (
+                        FLOP_PER_CYCLE_LOFI
+                        * hardware["cores"]
+                        * clock_ghz
+                        * 1e9
+                        / PASSES[FIDELITY]
+                    )
                     record.update(
                         tflops=round(work / seconds / 1e12, 1),
                         of_peak=round(work / seconds / peak, 3),
@@ -317,7 +341,8 @@ def main():
                 else:
                     gbps = work / seconds / 1e9
                     record.update(
-                        gbps=round(gbps, 1), of_peak=round(gbps / DRAM_GBPS, 3)
+                        gbps=round(gbps, 1),
+                        of_peak=round(gbps / hardware["dram_gbps"], 3),
                     )
             before = programs()
             if before is not None:

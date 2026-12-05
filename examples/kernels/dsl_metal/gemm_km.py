@@ -12,6 +12,7 @@ import torch
 
 import kohakutt
 import kohakutt.dsl.metal as km
+from kohakutt.device.info import panels
 
 # Output subblocks (rows, columns) with fp32 registers, fewest unpacked tiles first.
 SUBBLOCKS = ((1, 4), (4, 1), (2, 2), (1, 3), (3, 1), (1, 2), (2, 1), (1, 1))
@@ -288,22 +289,23 @@ DTYPES = {"a": "bfloat16", "w": "bfloat16", "out": "bfloat16"}
 SCHEMA = "kohakutt_example::gemm_km(Tensor a, Tensor w, bool w_nk) -> Tensor"
 
 
-# Column spans ((first, last), ...) a row's multicast stays inside: the backend's panels
-# of physically contiguous columns on a p150 grid (None: the whole row).
-PANELS = ((0, 6), (7, 10))
-
-
 def panels_for(cols):
-    """PANELS cut to a grid of `cols` columns."""
-    if PANELS is None:
-        return None
-    return tuple((x0, min(x1, cols - 1)) for x0, x1 in PANELS if x0 < cols)
+    """Physically contiguous column spans cut to the launch grid."""
+    try:
+        spans = panels()
+    except (AttributeError, ValueError):
+        spans = {8: ((0, 3), (4, 7)), 11: ((0, 5), (6, 10))}.get(cols, ((0, cols - 1),))
+    return tuple((x0, min(x1, cols - 1)) for x0, x1 in spans if x0 < cols)
+
+
+def traced(cols, rows, two_d=False):
+    """The program on a grid of `cols` x `rows` cores in either layout."""
+    return _traced(cols, rows, two_d, panels_for(cols) if two_d else None)
 
 
 @functools.cache
-def traced(cols, rows, two_d=False):
-    """The program on a grid of `cols` x `rows` cores in either layout."""
-    return gemm_program.trace(km.Machine(cols, rows), DTYPES, two_d=two_d)
+def _traced(cols, rows, two_d, spans):
+    return gemm_program.trace(km.Machine(cols, rows), DTYPES, two_d=two_d, panels=spans)
 
 
 def budget():

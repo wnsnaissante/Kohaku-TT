@@ -4,14 +4,17 @@ two matrix-unit products (`q @ k.T`, `p @ v`), row reductions of the scores, col
 values and the carried state (running maximum and sum, the output accumulator)."""
 
 import contextlib
+import math
 import os
 from dataclasses import dataclass, field
 
+import torch
+
 import kohakutt.dsl.metal as km
 from kohakutt.dsl.tile.columns import _Some
-from kohakutt.dsl.tile.ir import BF16, F32, Int, Node, fail
+from kohakutt.dsl.tile.ir import BF16, F32, Int, Node, _shape_tiles, fail
 from kohakutt.dsl.tile.lower import Values, _Units
-from kohakutt.dsl.tile.plan import SLOTS, Leaf, _Compiler
+from kohakutt.dsl.tile.plan import SLOTS, TILE_BYTES, Leaf, _Compiler
 
 # Value of a masked score: far below any score, finite (no inf - inf).
 MASKED = -1e30
@@ -37,8 +40,6 @@ PIPE = os.environ.get("KTT_TILE_PIPE", "1") == "1"
 def score_masks(keys, device=None):
     """The mask tiles kd.mask_scores reads, for `keys` keys: a [5, 32, 32] fp32
     tensor (0, keys past the last key's column, keys after the query, both, all)."""
-    import torch
-
     tiles = torch.zeros(MASK_TILES, 32, 32)
     col = torch.arange(32).view(1, 32).expand(32, 32)
     row = torch.arange(32).view(32, 1).expand(32, 32)
@@ -1158,16 +1159,18 @@ class AttentionPlan:
 
     def bounds(self):
         """{name: seconds} of lower bounds: DRAM, the matrix unit, the vector unit."""
-        from kohakutt.dsl.tile.plan import CLOCK, DRAM_RATE
-
+        machine = self.program.machine if self.program is not None else km.P150A
         dt = self.design_dt
         per_core = self.score_tiles / max(1, self.cores)
         return {
-            "DRAM (512 GB/s)": (self.bytes_read + self.bytes_written) / DRAM_RATE,
+            f"DRAM ({machine.dram_bw_bps / 1e9:g} GB/s)": (
+                self.bytes_read + self.bytes_written
+            )
+            / machine.dram_bw_bps,
             # Two products of dt tile matmuls per score tile, about 64 cycles each.
-            "matrix unit (estimate)": per_core * 2 * dt * 64 / CLOCK,
+            "matrix unit (estimate)": per_core * 2 * dt * 64 / machine.clock_hz,
             # exp on a score tile: about 300 cycles (the backend's flash kernel).
-            "vector unit (estimate)": per_core * 300 / CLOCK,
+            "vector unit (estimate)": per_core * 300 / machine.clock_hz,
         }
 
     def report(self):
@@ -1193,11 +1196,6 @@ class AttentionPlan:
 
 def attention_plan(d, program, runtime, env):
     """The AttentionPlan of one call."""
-    import math
-
-    from kohakutt.dsl.tile.ir import _shape_tiles
-    from kohakutt.dsl.tile.plan import TILE_BYTES
-
     units = d.ir.grid.count.eval(env)
     cores = program.core_count(runtime)
     q, k = d.q.attrs["view"].tensor, d.k.attrs["view"].tensor

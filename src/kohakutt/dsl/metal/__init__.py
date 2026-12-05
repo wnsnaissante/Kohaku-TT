@@ -6,10 +6,19 @@ runs on the model, and a C++ emitter. `km.op` runs a program as a torch op.
 from kohakutt.dsl.metal import sfpu
 from kohakutt.dsl.metal.binding import Static, VerifyError, auto, minimum, select
 from kohakutt.dsl.metal.body import CBUse, CppFn, SfpuFn
+from kohakutt.dsl.metal.bridge import Call, Launcher, op
 from kohakutt.dsl.metal.dump import dump, fingerprint
 from kohakutt.dsl.metal.emit import cache_dir, emit, source
 from kohakutt.dsl.metal.lane import Lane
-from kohakutt.dsl.metal.machine import L1_BUDGET, SIZE_CLASSES, CoreSet, Machine
+from kohakutt.dsl.metal.machine import (
+    L1_BUDGET,
+    N150S_ETH,
+    N150S_WORKER,
+    P150A,
+    SIZE_CLASSES,
+    CoreSet,
+    Machine,
+)
 from kohakutt.dsl.metal.model import Out, Program, Template, TensorRef, program
 from kohakutt.dsl.metal.pages import PageWarning
 from kohakutt.dsl.metal.passes import k_passes, matmul_passes
@@ -30,7 +39,10 @@ __all__ = [
     "L1_BUDGET",
     "Launcher",
     "Machine",
+    "N150S_ETH",
+    "N150S_WORKER",
     "Out",
+    "P150A",
     "PageWarning",
     "Program",
     "SfpuFn",
@@ -53,12 +65,3 @@ __all__ = [
     "source",
     "verify",
 ]
-
-
-def __getattr__(name):
-    """`Call`, `Launcher` and `op` load the torch bridge on first use."""
-    if name in ("Call", "Launcher", "op"):
-        from kohakutt.dsl.metal import bridge
-
-        return getattr(bridge, name)
-    raise AttributeError(name)

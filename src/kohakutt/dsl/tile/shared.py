@@ -10,7 +10,8 @@ import kohakutt.dsl.metal as km
 from kohakutt.dsl.metal.binding import as_expr
 from kohakutt.dsl.metal.passes import _partials
 from kohakutt.dsl.tile.ir import F32, Int, fail
-from kohakutt.dsl.tile.plan import Leaf
+from kohakutt.dsl.tile.lower import Values
+from kohakutt.dsl.tile.plan import TILE_BYTES, Leaf
 
 # Output subblocks (rows, columns) with fp32 registers, fewest unpacked tiles first.
 SUBBLOCKS = ((1, 4), (4, 1), (2, 2), (1, 3), (3, 1), (1, 2), (2, 1), (1, 1))
@@ -34,7 +35,7 @@ def _l1(bm, bn, kb, sub, rows):
 
 
 @functools.cache
-def plan(mt, kt, nt, cores, extra, rows):
+def plan(mt, kt, nt, cores, extra, rows, budget=BUDGET):
     """{name: value} of the block plan for [mt, kt] @ [kt, nt] tiles on `cores`
     cores (the backend's one-row-per-core search), or None when nothing fits."""
     pcm = math.ceil(mt / cores)
@@ -43,7 +44,7 @@ def plan(mt, kt, nt, cores, extra, rows):
     def values(bm, bn, nbh, nbw, kb, sh, sw):
         kb = min(kb, kt)
         nk = math.ceil(kt / kb)
-        if _l1(bm, bn, kb, sh * sw, rows) > BUDGET:
+        if _l1(bm, bn, kb, sh * sw, rows) > budget:
             return None
         if bm * kb > A_MOST or kb * bn > W_MOST or bm * bn > OUT_MOST:
             return None
@@ -107,8 +108,6 @@ def lower_grid2d(d, machine):
     """(km.Program, Values) of matmul design `d` with a shared along core rows and
     w down core columns: core (x, y) computes output tiles of rows y * pr .. and
     columns x * pc ..; the left column reads a, the top row reads w."""
-    from kohakutt.dsl.tile.lower import Values
-
     check_shared(d)
     if machine.rows < 2 or machine.cols < 2:
         fail("two shared operands need a grid of two core rows and two columns")
@@ -133,7 +132,7 @@ def lower_grid2d(d, machine):
         def fn(env, cores):
             found = plan2d(
                 env[mt.name], env[kt.name], env[nt.name], gx, gy, extra,
-                len(rows_in), km.L1_BUDGET,
+                len(rows_in), machine.l1_budget,
             )  # fmt: skip
             if found is None:
                 fail(f"{ir.name}: no 2-D block plan fits L1")
@@ -268,8 +267,6 @@ def lower_grid2d(d, machine):
 
 def lower_shared(d, machine):
     """(km.Program, Values) of matmul design `d` with w shared down core columns."""
-    from kohakutt.dsl.tile.lower import Values
-
     check_shared(d)
     if machine.rows < 2:
         fail("a shared w needs a grid of two core rows or more")
@@ -295,7 +292,13 @@ def lower_shared(d, machine):
     def pick(name):
         def fn(env, cores):
             found = plan(
-                env[mt.name], env[kt.name], env[nt.name], cores, extra, len(rows)
+                env[mt.name],
+                env[kt.name],
+                env[nt.name],
+                cores,
+                extra,
+                len(rows),
+                min(BUDGET, machine.l1_budget),
             )
             if found is None:
                 fail(f"{ir.name}: no block plan of the shared form fits L1")
@@ -521,8 +524,6 @@ def _passes(c, shape, cb_a, cb_w, part, cb_out, epilogue):
 
 def shared_reads(d, runtime, env, machine_cols, cores):
     """(bytes read, bytes written) of one call of the shared form."""
-    from kohakutt.dsl.tile.plan import TILE_BYTES
-
     store, _ = d.stores[0]
     mt, kt = d.ir.grid.count.eval(env), d.ir.loop.count.eval(env)
     nt = Int("size", value=("row_tiles", store.view.tensor.name, None)).eval(env)
