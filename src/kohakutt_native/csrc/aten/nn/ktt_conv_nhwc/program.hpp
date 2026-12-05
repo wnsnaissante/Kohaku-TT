@@ -56,11 +56,12 @@ namespace ktt::bridge::ktt_conv_nhwc {
     enum class Tables { Cache, Once, CachedOnly };
 
     // The conv of x (Nhwc TILE [1, 1, N H W, C] bf16, zero tile padding) with
-    // prepare()'s W' `wp`: Nhwc TILE [1, 1, N H W, O] bf16 with zero tile padding, in
+    // prepare()'s W' `wp`: Nhwc TILE [1, 1, N H W, O] bf16 in
     // `memory`. nullopt when no plan's circular buffers fit the budget or no fitting
     // plan has a copy table under `tables`. With `xt` (TILE [Ct 32, Mt 32] bf16), the
     // program also writes X^T into it: tile (cb, m) the transpose of x's tile (m, cb);
-    // nothing is written on nullopt. On the stream worker.
+    // nothing is written on nullopt. On Wormhole, bias_row seeds the FP32 sum before
+    // its BF16 conversion. The caller clears biased pixel padding. Runs on the stream worker.
     std::optional<ttnn::Tensor> run(
         const ttnn::Tensor& x,
         const ttnn::Tensor& wp,
@@ -68,7 +69,8 @@ namespace ktt::bridge::ktt_conv_nhwc {
         const ttnn::ComputeKernelConfig& config,
         const tt::tt_metal::MemoryConfig& memory,
         Tables tables,
-        const ttnn::Tensor* xt = nullptr
+        const ttnn::Tensor* xt = nullptr,
+        const ttnn::Tensor* bias_row = nullptr
     );
 
     // Test hook. With go > 0, run() takes only the plan (go columns per pixel block,

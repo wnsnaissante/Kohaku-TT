@@ -1,11 +1,15 @@
 // Conv compute: per output row tile, every tap's 32 row-major input rows (CB 0, Ct
 // tiles wide) tilized into CB 2 (K = taps x Ct tiles), then out[j] = sum_k act[k] @
-// w[k, j] accumulated in DST (fp32) for the nt column tiles and packed into CB 16.
+// w[k, j] for the nt column tiles. Wormhole sums the FP32 products in CB 24.
+// The output is packed to BF16 in CB 16.
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/tilize.h"
+#if defined(ARCH_WORMHOLE)
+#include "partials.hpp"
+#endif
 
 // Runtime args (per core: rows, nt; the rest common): output row tiles, column tiles
 // (nt <= 4), taps (KH KW), Ct.
@@ -32,6 +36,29 @@ void kernel_main() {
 
         matmul_init(cb_act, cb_w);
         cb_wait_front(cb_act, k_tiles);
+#if defined(ARCH_WORMHOLE)
+        // Keep independent products in fresh DST and combine them in the
+        // FP32 packer, avoiding the matrix unit's cross-tap cancellation erratum.
+        constexpr uint32_t cb_part = 24;
+        cb_reserve_back(cb_part, nt);
+        pack_reconfig_data_format(cb_part);
+        pack_reconfig_l1_acc(0);
+        for (uint32_t k = 0; k < k_tiles; ++k) {
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < nt; ++j) {
+                matmul_tiles(cb_act, cb_w, k, k * nt + j, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            if (k == 1) {
+                pack_reconfig_l1_acc(1);
+            }
+            ktt_conv::pack_tiles(cb_part, nt);
+            tile_regs_release();
+        }
+        cb_push_back(cb_part, nt);
+        ktt_conv::finish_partials(cb_w, nt, nt);
+#else
         cb_reserve_back(cb_out, nt);
         tile_regs_acquire();
         for (uint32_t k = 0; k < k_tiles; ++k) {
@@ -46,6 +73,7 @@ void kernel_main() {
         }
         tile_regs_release();
         cb_push_back(cb_out, nt);
+#endif
         cb_pop_front(cb_act, k_tiles);
     }
     cb_pop_front(cb_w, k_tiles * nt);

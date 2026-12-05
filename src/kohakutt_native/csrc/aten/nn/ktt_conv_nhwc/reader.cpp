@@ -30,10 +30,11 @@ namespace {
 
 }  // namespace
 
-// Compile-time args: TensorAccessorArgs of W', table. Common runtime args: W', table
-// addresses, Ct, Nt, taps, bn_b, nnb, npb, iters, semaphore ids (W count, W flag,
-// planes ready, planes done, a0 go, a0 done), table page bytes, planes slot bytes. Per
-// core: n0, first table page, even tiles per step, top (1 / 0), multicast rectangle
+// Compile-time args: TensorAccessorArgs of W', table, and bias when present.
+// Common runtime args: W' and table addresses, Ct, Nt, taps, bn_b, nnb, npb, iters,
+// semaphore ids (W count, W flag, planes ready, planes done, a0 go, a0 done), table
+// page bytes, planes slot bytes and optional bias address. Per core: n0, first
+// table page, even tiles per step, top (1 / 0), multicast rectangle
 // (start x, y, end x, y) and receiver count, top (x, y), rot, k0.
 void kernel_main() {
     constexpr auto w_args = TensorAccessorArgs<0>();
@@ -128,6 +129,21 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(s_x, s_y, w_count), 1);
     };
 
+#if defined(ARCH_WORMHOLE) && defined(HAS_BIAS)
+    // One tiled bias row per local Cout group, kept through every pixel block.
+    constexpr uint32_t cb_bias = 4;
+    constexpr auto
+        b_args = TensorAccessorArgs<t_args.next_compile_time_args_offset()>();
+    const auto bias = TensorAccessor(b_args, get_common_arg_val<uint32_t>(17), kTile);
+    const uint32_t count = nnb * bn_b;
+    cb_reserve_back(cb_bias, count);
+    const uint32_t base = get_write_ptr(cb_bias);
+    for (uint32_t j = 0; j < count; ++j) {
+        noc_async_read_page(n0 + j, bias, base + j * kTile);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_bias, count);
+#endif
     table_read(0);
     noc_async_read_barrier_with_trid(kTableTrid);
     cb_reserve_back(cb_w, w_block);

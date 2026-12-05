@@ -13,6 +13,7 @@
 #include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 
+#include "core/device/device.hpp"
 #include "core/device/handle.hpp"
 #include "core/device/program.hpp"
 #include "ttnn/operations/creation/creation.hpp"
@@ -21,6 +22,7 @@
 namespace ktt::bridge::ktt_conv {
     namespace {
 
+        constexpr uint32_t kPart = 4096;       // fp32 partial tile bytes
         constexpr uint32_t kTile = 2048;       // bf16 tile bytes
         constexpr uint32_t kRowsPerPage = 32;  // pixel rows per page of to_rows()
 
@@ -42,7 +44,8 @@ namespace ktt::bridge::ktt_conv {
         // CB bytes of a core with nt column tiles.
         uint64_t cb_bytes(const Geometry& g, uint32_t nt) {
             const uint64_t ct = g.c / 32, k = uint64_t{g.kh} * g.kw * ct;
-            return (k * nt + 2 * ct + k + 2 * nt) * kTile;
+            const uint32_t partial_bytes = detail::is_wormhole() ? nt * kPart : 0;
+            return (k * nt + 2 * ct + k + 2 * nt) * kTile + partial_bytes;
         }
 
         // Bytes of the reader's two window sets (kh windows of 32 + (kw - 1) dw rows).
@@ -163,14 +166,18 @@ namespace ktt::bridge::ktt_conv {
             ProgramDescriptor desc;
             const auto bf16 = tt::DataFormat::Float16_b;
             const uint32_t k = g.kh * g.kw * ct;
-            const auto tiles_cb = [&](uint8_t index,
+            const auto tiles_cb = [&](
+                                      uint8_t index,
                                       uint32_t tiles,
-                                      const CoreRangeSet& on) {
+                                      const CoreRangeSet& on,
+                                      tt::DataFormat format = tt::DataFormat::Float16_b
+                                  ) {
+                const uint32_t page = format == tt::DataFormat::Float32 ? kPart : kTile;
                 return CBDescriptor{
-                    .total_size = tiles * kTile,
+                    .total_size = tiles * page,
                     .core_ranges = on,
                     .format_descriptors = {CBFormatDescriptor{
-                        .buffer_index = index, .data_format = bf16, .page_size = kTile
+                        .buffer_index = index, .data_format = format, .page_size = page
                     }}
                 };
             };
@@ -183,22 +190,9 @@ namespace ktt::bridge::ktt_conv {
                 {.cb = 1, .written = static_cast<uint64_t>(k) * nt * kTile},
                 {.cb = 2, .pushes = {ct}},
             };
-            // The output ring: two pushes of the core's column tiles (the last group
-            // may have fewer than nt).
-            std::map<uint32_t, std::vector<CoreRange>> by_width;
-            for (const auto& wk : work) {
-                by_width[wk.n].emplace_back(wk.core, wk.core);
-            }
-            for (const auto& [width, on] : by_width) {
-                rings.push_back(
-                    {.cb = 16,
-                     .pushes = {width},
-                     .at = static_cast<int32_t>(desc.cbs.size())}
-                );
-                desc.cbs.push_back(
-                    tiles_cb(16, 2 * width, CoreRangeSet(on).merge_ranges())
-                );
-            }
+            // Allocate every full-range CB before splitting the cores by width.
+            // TT-Metal can otherwise place the shared window inside a wider
+            // group's partials when the two groups have different L1 ends.
             if (window) {
                 const auto bytes = static_cast<uint32_t>(window_bytes(g));
                 desc.cbs.push_back(
@@ -214,6 +208,31 @@ namespace ktt::bridge::ktt_conv {
                 );
                 // Two window sets addressed from the base.
                 rings.push_back({.cb = 3, .written = bytes});
+            }
+            // The output ring: two pushes of the core's column tiles (the last group
+            // may have fewer than nt).
+            std::map<uint32_t, std::vector<CoreRange>> by_width;
+            for (const auto& wk : work) {
+                by_width[wk.n].emplace_back(wk.core, wk.core);
+            }
+            for (const auto& [width, on] : by_width) {
+                rings.push_back(
+                    {.cb = 16,
+                     .pushes = {width},
+                     .at = static_cast<int32_t>(desc.cbs.size())}
+                );
+                const auto cores_of_width = CoreRangeSet(on).merge_ranges();
+                desc.cbs.push_back(tiles_cb(16, 2 * width, cores_of_width));
+                if (detail::is_wormhole()) {
+                    rings.push_back(
+                        {.cb = 24,
+                         .pushes = {width},
+                         .at = static_cast<int32_t>(desc.cbs.size())}
+                    );
+                    desc.cbs.push_back(
+                        tiles_cb(24, width, cores_of_width, tt::DataFormat::Float32)
+                    );
+                }
             }
 
             const uint32_t row_bytes = g.c * 2;
@@ -268,17 +287,24 @@ namespace ktt::bridge::ktt_conv {
                     .config = WriterConfigDescriptor{}
                 }
             );
+            ComputeConfigDescriptor compute{
+                .math_fidelity = config.math_fidelity,
+                .fp32_dest_acc_en = true,
+                .math_approx_mode = false
+            };
+            if (detail::is_wormhole()) {
+                compute.unpack_to_dest_mode.assign(
+                    NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default
+                );
+                compute.unpack_to_dest_mode[24] = UnpackToDestMode::UnpackToDestFp32;
+            }
             desc.kernels.push_back(
                 KernelDescriptor{
                     .kernel_source = program::source("nn/ktt_conv/compute.cpp"),
                     .core_ranges = range,
                     .runtime_args = compute_args,
                     .common_runtime_args = {g.kh * g.kw, ct},
-                    .config = ComputeConfigDescriptor{
-                        .math_fidelity = config.math_fidelity,
-                        .fp32_dest_acc_en = true,
-                        .math_approx_mode = false
-                    }
+                    .config = compute
                 }
             );
             constexpr auto all = program::Slot::kCommon;

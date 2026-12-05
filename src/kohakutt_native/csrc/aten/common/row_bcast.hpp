@@ -1,6 +1,7 @@
 // Broadcast row zero to a full tile in FP32 DST. Wormhole's BF16 unary ROW
 // datacopy uses MOVB2D, which does not widen the row into FP32 DST correctly.
-#pragma once
+#ifndef KTT_ATEN_COMMON_ROW_BCAST_HPP
+#define KTT_ATEN_COMMON_ROW_BCAST_HPP
 
 #include "api/compute/bcast.h"
 #if defined(ARCH_WORMHOLE)
@@ -62,3 +63,5 @@ namespace ktt_row_bcast {
     }
 
 }  // namespace ktt_row_bcast
+
+#endif  // KTT_ATEN_COMMON_ROW_BCAST_HPP

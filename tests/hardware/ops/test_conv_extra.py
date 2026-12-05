@@ -42,7 +42,10 @@ def test_conv_narrow_last_column_group(native, out_channels):
     every core takes several output row tiles."""
     x = torch.randn(1, 32, 96, 96).bfloat16()
     w = (torch.randn(out_channels, 32, 3, 3) / 17).bfloat16()
-    got = F.conv2d(x.to("tt"), w.to("tt"), padding=1).cpu()
+    xt, wt = x.to("tt"), w.to("tt")
+    got = F.conv2d(xt, wt, padding=1).cpu()
+    again = F.conv2d(xt, wt, padding=1).cpu()
+    assert torch.equal(got, again), "same-input convolution changed between launches"
     want = F.conv2d(x.double(), w.double(), padding=1)
     assert _worst_column_tile(got.movedim(1, -1), want.movedim(1, -1)) > 0.999
 

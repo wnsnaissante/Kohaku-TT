@@ -6,10 +6,8 @@ reads back as NCHW and feeds the next op.
 Bounds on the relative RMS error against float64: at HiFi4 at most 1.05x CPU bf16's
 (products exact, summed in fp32); at the default fidelity (HiFi2) at most 3x CPU bf16's,
 since at HiFi2 the activations (srcB) keep 1+6 of bf16's 1+7 mantissa bits, about 2.6x
-CPU bf16's error. The route adds the bias to the bf16 conv output, rounding twice (as
-conv2d()'s other routes do), so the CPU bf16 reference rounds the conv to bf16 and then
-adds the bias in bf16; against a single rounding the error would be about sqrt(2) times
-larger.
+CPU bf16's error. The reference follows the route's bias rounding. Wormhole's multi-tap
+kernel includes bias in the FP32 sum. Other routes add bias after the BF16 pack.
 """
 
 import math
@@ -17,6 +15,8 @@ import math
 import pytest
 import torch
 import torch.nn.functional as F
+
+from kohakutt.device.info import device_profile
 
 # (N, C, H, W, O, K)
 SMALL = [
@@ -85,7 +85,7 @@ def rel(got, ref):
 
 def problem(shape, bias, seed=0):
     """x, w, b (or None) in bf16, the float64 reference and CPU bf16's relative error:
-    the conv rounded to bf16, then the bias added in bf16, as the route does."""
+    the conv rounded to bf16, then the bias added in bf16."""
     n, c, h, w, o, k = shape
     x = sample((n, c, h, w), seed)
     wt = sample((o, c, k, k), seed + 1, 1 / math.sqrt(c * k * k))
@@ -119,6 +119,8 @@ def conv(native, x, wt, b, k, fidelity=None):
 def check(native, shape, bias, nhwc_input):
     x, wt, b, ref, cpu_rel = problem(shape, bias)
     k = shape[5]
+    if bias and k > 1 and device_profile().arch == "wormhole_b0":
+        cpu_rel = rel(ref.bfloat16(), ref)
     xt = as_nhwc(x) if nhwc_input else x.to("tt")
     before = runs()
     y4 = conv(native, xt, wt, b, k, "HiFi4")
@@ -148,6 +150,47 @@ def test_small(native, shape, bias):
 @pytest.mark.parametrize("shape", MODELS, ids=shape_id)
 def test_models(native, shape):
     check(native, shape, True, nhwc_input=True)
+
+
+@pytest.mark.hw
+def test_model_512k3_without_bias(native):
+    check(native, (1, 512, 64, 64, 512, 3), False, nhwc_input=True)
+
+
+@pytest.mark.hw
+@pytest.mark.parametrize("channels_last", [False, True], ids=["nchw", "nhwc"])
+def test_tap_cancellation(native, monkeypatch, channels_last):
+    """A dot of 1 - 2**-23 followed by a tap of -1 must retain the small residual."""
+    monkeypatch.setenv("KTT_NHWC", "1" if channels_last else "0")
+    x = torch.ones(1, 32, 9, 11, dtype=torch.bfloat16)
+    w = torch.zeros(192, 32, 3, 3, dtype=torch.bfloat16)
+    # Scale each output group differently so packing to the wrong tile is visible.
+    scale = torch.arange(6).exp2().repeat_interleave(32)
+    w[:, 0, 1, 0] = scale
+    w[:, 16, 1, 0] = -scale * 2**-23
+    w[:, 0, 1, 1] = -scale
+    want = F.conv2d(x.double(), w.double(), padding=1).bfloat16()
+    before = runs()
+    got = conv(native, x.to("tt"), w, None, 3, "HiFi4")
+    assert runs() - before == int(channels_last)
+    assert layout(got) == ("nhwc" if channels_last else "nchw")
+    assert torch.equal(got.cpu(), want)
+
+
+@pytest.mark.hw
+def test_bias_rounding(native):
+    # A quarter of one BF16 ulp at 1 survives only when bias is part of the FP32 sum.
+    x = torch.ones(1, 64, 5, 7, dtype=torch.bfloat16)
+    scale = (torch.arange(37) % 5).exp2().bfloat16()
+    w = torch.zeros(37, 64, 3, 3, dtype=torch.bfloat16)
+    w[:, 0, 1, 1] = scale
+    w[:, 1, 1, 1] = scale / 512
+    before = runs()
+    got = conv(native, x.to("tt"), w, -scale, 3, "HiFi4")
+    assert runs() == before + 1
+    expected = scale / 512 if device_profile().arch == "wormhole_b0" else 0 * scale
+    assert torch.equal(got.cpu(), expected.view(1, -1, 1, 1).expand(1, -1, 5, 7))
+    assert torch.ops.ktt._debug_padding_max(got) == 0
 
 
 # (shape, (go, bm_b, npb, bn_b)): plans whose cores walk their share in blocks.

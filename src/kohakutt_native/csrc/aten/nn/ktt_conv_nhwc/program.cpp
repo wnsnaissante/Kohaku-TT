@@ -489,23 +489,25 @@ namespace ktt::bridge::ktt_conv_nhwc {
             };
         }
 
-        // io: x, W', table, X^T (the side output) when given, then out.
+        // io: x, W', table, optional X^T, optional bias row, then out.
         program::Built describe(
             const CoreTables& l,
             const std::vector<ttnn::Tensor>& io,
             const ttnn::ComputeKernelConfig& config,
-            uint32_t iters
+            uint32_t iters,
+            bool side,
+            bool has_bias
         ) {
             using namespace tt::tt_metal;
             const Plan& pl = l.plan;
             const auto& x = io[0];
             const auto& wp = io[1];
             const auto& tab = io[2];
-            const bool side = io.size() > 4;
-            const uint32_t out_index = side ? 4 : 3;
+            const uint32_t out_index = static_cast<uint32_t>(io.size()) - 1;
             const auto& out = io[out_index];
             // Without a side output the writer's X^T accessor is the output's, unused.
-            const auto& xt = io[3];
+            const uint32_t xt_index = side ? 3 : out_index;
+            const auto& xt = io[xt_index];
             auto phys = [](uint32_t cx, uint32_t cy) {
                 const auto c = detail::device()->worker_core_from_logical_core(
                     CoreCoord(cx, cy)
@@ -625,6 +627,9 @@ namespace ktt::bridge::ktt_conv_nhwc {
                 {16, 2 * pl.sub, kTile, bf16},
                 {24, part_pages, kPart, tt::DataFormat::Float32},
             };
+            if (has_bias) {
+                cbs.push_back({4, pl.bn, kTile, bf16});
+            }
             if (side) {
                 // Transposed input tiles: compute is at most two steps ahead of the
                 // writer.
@@ -651,6 +656,9 @@ namespace ktt::bridge::ktt_conv_nhwc {
                 {.cb = 16, .pushes = {pl.sub}},
                 {.cb = 24, .pushes = {pl.sub}},
             };
+            if (has_bias) {
+                rings.push_back({.cb = 4, .pushes = {pl.bn}});
+            }
             if (pl.n_odd > 0) {
                 rings.push_back({.cb = 3, .pushes = {pl.n_odd}});
             }
@@ -753,6 +761,15 @@ namespace ktt::bridge::ktt_conv_nhwc {
                     }
                 }
             );
+            if (has_bias) {
+                const auto& bias = io[out_index - 1];
+                auto& rd_kernel = desc.kernels.back();
+                rd_kernel.defines.emplace_back("HAS_BIAS", "1");
+                rd_kernel.compile_time_args = concat(
+                    rd_kernel.compile_time_args, accessor(bias)
+                );
+                rd_kernel.common_runtime_args.push_back(bias.buffer()->address());
+            }
             desc.kernels.push_back(
                 KernelDescriptor{
                     .kernel_source = program::source("nn/ktt_conv_nhwc/writer.cpp"),
@@ -817,10 +834,20 @@ namespace ktt::bridge::ktt_conv_nhwc {
                 {.kernel = 1,
                  .entry = program::Slot::kCommon,
                  .position = 22,
-                 .tensor = 3},
+                 .tensor = xt_index},
             };
+            if (has_bias) {
+                slots.push_back(
+                    {.kernel = 0,
+                     .entry = program::Slot::kCommon,
+                     .position = kReaderCommon,
+                     .tensor = out_index - 1}
+                );
+            }
             std::vector<program::ArgCount> args = {
-                {.kernel = 0, .per_core = kReaderArgs, .common = kReaderCommon},
+                {.kernel = 0,
+                 .per_core = kReaderArgs,
+                 .common = kReaderCommon + has_bias},
                 {.kernel = 1, .per_core = kWriterArgs, .common = kWriterCommon},
             };
             if (!feed_ranges.empty()) {
@@ -888,6 +915,9 @@ namespace ktt::bridge::ktt_conv_nhwc {
                     .config = compute
                 }
             );
+            if (has_bias) {
+                desc.kernels.back().defines.emplace_back("HAS_BIAS", "1");
+            }
             args.push_back({
                 .kernel = static_cast<uint32_t>(desc.kernels.size() - 1),
                 .per_core = kComputeArgs,
@@ -1005,7 +1035,8 @@ namespace ktt::bridge::ktt_conv_nhwc {
         const ttnn::ComputeKernelConfig& config,
         const tt::tt_metal::MemoryConfig& memory,
         Tables tables,
-        const ttnn::Tensor* xt
+        const ttnn::Tensor* xt,
+        const ttnn::Tensor* bias_row
     ) {
         using namespace tt::tt_metal;
         const uint32_t npix = g.n * g.h * g.w;
@@ -1057,7 +1088,8 @@ namespace ktt::bridge::ktt_conv_nhwc {
                 }
                 // The side output's ring: two steps of transposed input tiles.
                 const uint64_t side_bytes = xt ? 2ull * l->plan.bm_b * kTile : 0;
-                if (l->cb_bytes + side_bytes > budget ||
+                const uint64_t bias_bytes = bias_row ? uint64_t{l->plan.bn} * kTile : 0;
+                if (l->cb_bytes + side_bytes + bias_bytes > budget ||
                     (tables == Tables::CachedOnly && !l->device)) {
                     continue;
                 }
@@ -1096,10 +1128,18 @@ namespace ktt::bridge::ktt_conv_nhwc {
             key.add(*xt);
             io.push_back(*xt);
         }
+        if (bias_row) {
+            // Distinguish a bias-only launch from a side-output-only launch.
+            key.add("bias");
+            key.add(*bias_row);
+            io.push_back(*bias_row);
+        }
         io.push_back(out);
         const CoreTables& tables_of = *chosen;
         return program::launch(key, io, [&] {
-            return describe(tables_of, io, config, iters);
+            return describe(
+                tables_of, io, config, iters, xt != nullptr, bias_row != nullptr
+            );
         });
     }
 

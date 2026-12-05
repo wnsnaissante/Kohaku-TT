@@ -18,6 +18,7 @@
 #include "aten/nn/ktt_conv2/program.hpp"
 #include "aten/nn/ktt_conv_nhwc/program.hpp"
 #include "aten/nn/ktt_conv_nhwc_wgrad/program.hpp"
+#include "core/device/device.hpp"
 #include "core/device/handle.hpp"
 #include "core/device/numerics.hpp"
 #include "core/device/program.hpp"
@@ -1770,6 +1771,18 @@ namespace ktt::bridge {
                     xt = ttnn::to_memory_config(xt, memory);
                     g_nhwc_input_moves++;
                 }
+                std::optional<ttnn::Tensor> bias_row;
+                if (bias && detail::is_wormhole()) {
+                    auto row = ttnn::reshape(
+                        bias->tensor, detail::device_shape({1, 1, 1, o})
+                    );
+                    if (row.memory_config().is_sharded()) {
+                        row = ttnn::to_memory_config(row, tt::tt_metal::MemoryConfig{});
+                    }
+                    bias_row = row.layout() == tt::tt_metal::Layout::TILE
+                        ? row
+                        : ttnn::to_layout(row, tt::tt_metal::Layout::TILE);
+                }
                 auto out = ktt_conv_nhwc::run(
                     xt,
                     weight->tensor,
@@ -1777,12 +1790,18 @@ namespace ktt::bridge {
                     config,
                     memory,
                     tables,
-                    kept ? &kept->tensor : nullptr
+                    kept ? &kept->tensor : nullptr,
+                    bias_row ? &*bias_row : nullptr
                 );
                 ttnn::Tensor y;
                 if (out) {
                     y = *out;
                     g_nhwc_runs++;
+                    if (bias_row) {
+                        return detail::has_padding({1, 1, npix, o})
+                            ? detail::zero_padding(y)
+                            : y;
+                    }
                 } else {
                     // No plan fits now: TT-NN's conv2d of the Nhwc rows (conv2d()'s
                     // route for an Nhwc input).
