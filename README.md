@@ -114,6 +114,18 @@ One Wormhole n150s (n150 L), 8 x 8 grid (64 cores), 1.0 GHz, 12 GiB GDDR6 at
 | Custom Softmax, 1024 x 4096, bf16 | 0.36 ms | 47.0 GB/s |
 | Custom GEMV + bias, 1 x 4096 @ 4096 x 4096, bf16 | 0.24 ms | 139.8 GB/s |
 
+LLM measurements on one n150 L with bf16, `transformers` 5.26.0, and
+`KTT_FETCH_Q_BATCH=0`.
+
+| LLM models | Kohaku-TT | TT-NN kernels (`KTT_CUSTOM_KERNELS=0`) |
+|---|---|---|
+| Qwen2.5-0.5B prefill, 128 tokens | 41.5 ms eager (rel L2 3.19e-2), 34.9 ms compiled (rel L2 3.36e-2), 32.0 ms captured (rel L2 vs eager 0.0) | 58.8 ms eager (rel L2 3.29e-2), 48.2 ms compiled (rel L2 3.58e-2), 41.8 ms captured. Kohaku-TT is 1.31x-1.42x faster. |
+| Qwen2.5-0.5B prefill, 2048 tokens | 137.8 ms eager (14.9k tok/s), 149.9 ms captured (rel L2 vs eager 0.0) | 204.8 ms eager (10.0k tok/s), 219.1 ms captured. Kohaku-TT is 1.46x-1.49x faster. |
+| Qwen2.5-0.5B greedy decode | 19.5 tok/s eager (51.3 ms/tok), 57.8 tok/s compiled (17.3 ms/tok) | 8.9 tok/s eager (112.7 ms/tok), 27.6 tok/s compiled (36.2 ms/tok). Kohaku-TT is 2.09x-2.20x faster. |
+| Qwen2.5-0.5B LoRA training step (batch 2, seq 64, 0.54M trainable) | 172.5 ms steady-state (loss 13.17 → 10.00 over 10 steps) | Blocked by the large-gather guard (19.4M elements in vocab cross-entropy) |
+| Qwen3-0.6B greedy decode | 12.4 tok/s eager (80.6 ms/tok), 40.4 tok/s compiled (24.8 ms/tok) |
+| Qwen3.5-4B greedy decode (24 GDN layers, prompt 16, 16 new tokens) | 148.7 ms/step `transformers` reference (6.7 tok/s), 109.5 ms/step with `gdn_decode_km` (9.1 tok/s, 16/16 identical tokens) | 418.1 ms/step (2.4 tok/s, 16/16 identical tokens). Kohaku-TT is 2.81x faster without `gdn_decode_km` and 3.82x faster with `gdn_decode_km`. |
+
 On Wormhole, `KTT_FETCH_Q_BATCH` defaults to `0`. Set `KTT_FETCH_Q_BATCH=8` to
 opt in to eager launch batching.
 
