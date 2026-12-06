@@ -5,6 +5,7 @@ layer as transformers runs it. Prefill is unchanged; KTT_GDN_DECODE=0 turns it o
 
 import argparse
 import importlib.util
+import inspect
 import os
 import time
 import types
@@ -32,23 +33,28 @@ def enabled():
     return os.environ.get("KTT_GDN_DECODE", "1") != "0"
 
 
-def gdn_forward(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
+def gdn_forward(
+    self, hidden_states, cache=None, attention_mask=None, *, cache_params=None, **kwargs
+):
     """Qwen3_5GatedDeltaNet.forward with the cached decode step on the kernel: the
     recurrent state is updated in place (the cache's own tensor); otherwise the
     transformers forward."""
+    if cache is None:
+        cache = cache_params
     n, seq_len, _ = hidden_states.shape
     layer = self.layer_idx
     decode = (
         enabled()
         and seq_len == 1
-        and cache_params is not None
-        and not cache_params.is_recording_past(layer)
+        and cache is not None
+        and not cache.is_recording_past(layer)
         and hidden_states.device.type == "tt"
     )
-    conv_state = cache_params.get_conv_state(layer) if decode else None
-    state = cache_params.get_recurrent_state(layer) if decode else None
+    conv_state = cache.get_conv_state(layer) if decode else None
+    state = cache.get_recurrent_state(layer) if decode else None
     if conv_state is None or state is None or state.dtype != torch.float32:
-        return self._ktt_forward(hidden_states, cache_params, attention_mask, **kwargs)
+        # Both transformers signatures accept the cache as the second argument.
+        return self._ktt_forward(hidden_states, cache, attention_mask, **kwargs)
     hidden_states = m35.apply_mask_to_padding_states(hidden_states, attention_mask)
     mixed_qkv = m35.causal_conv1d_update(
         self.in_proj_qkv(hidden_states).transpose(1, 2),
@@ -60,6 +66,9 @@ def gdn_forward(self, hidden_states, cache_params=None, attention_mask=None, **k
     z = self.in_proj_z(hidden_states).reshape(-1, self.head_v_dim)
     b, a = self.in_proj_b(hidden_states), self.in_proj_a(hidden_states)
     o = _kernel()(state, mixed_qkv, a, b, self.A_log, self.dt_bias)
+    # Keep the cache's token count in sync with the in-place convolution update.
+    if hasattr(cache, "increase_count"):
+        cache.increase_count(layer, 0)
     o = self.norm(o.reshape(-1, self.head_v_dim), z).reshape(n, 1, -1)
     return self.out_proj(o)
 
@@ -97,17 +106,21 @@ def load(name, dev):
 def greedy(model, config, ids, new, dev):
     """`new` greedy tokens after `ids` with a DynamicCache: (tokens, ms per step)."""
     cache = DynamicCache(config=config)
+    forward_params = inspect.signature(model.forward).parameters
+    cache_name = "cache" if "cache" in forward_params else "past_key_values"
+    cache_kwargs = {cache_name: cache}
     tokens, steps = [], []
     x, pos = ids, torch.arange(ids.shape[1])
     with torch.no_grad():
         for _ in range(new):
             start = time.perf_counter()
+            if "cache_position" in forward_params:
+                cache_kwargs["cache_position"] = pos.to(dev)
             logits = model(
                 input_ids=x.to(dev),
-                past_key_values=cache,
                 position_ids=pos[None].to(dev),
-                cache_position=pos.to(dev),
                 use_cache=True,
+                **cache_kwargs,
             ).logits
             x = logits[:, -1:].argmax(-1).cpu()
             steps.append((time.perf_counter() - start) * 1e3)
